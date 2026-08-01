@@ -1,3 +1,5 @@
+@import "tailwindcss";
+
 * { box-sizing: border-box; }
 :root {
   --bg: #0f1220; --panel: #191d31; --panel2: #222741; --text: #e6e8f0;
@@ -67,3 +69,11 @@ pre { background: #0d1020; border: 1px solid var(--border); border-radius: 6px;
 .composer textarea { min-height: 44px; }
 .filechip { display: inline-block; margin-top: 6px; padding: 2px 8px; border-radius: 6px;
   background: #0d1020; border: 1px solid var(--border); font-size: 11px; }
+
+
+.container:has(.execution) {
+  max-width: none;
+  width: 100%;
+  padding: 20 20 20 20;
+
+}
