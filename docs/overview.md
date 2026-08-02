@@ -63,7 +63,7 @@ ai-multi-agent/
     ai_agent/ai_agent.py      # chạy prompt: gọi LLM thật nếu có AI_AGENT_KEYS, không thì echo dummy. task "node.ai_agent"
     parser/excel_reader.py    # đọc Excel -> rows (openpyxl). task name "node.excel_reader"
     _template.py  # template copy-paste để thêm tool mới (inert, chưa đăng ký)
-    base.py       # run_step: khung done/re-ask/output chung
+    base.py       # BaseNode: class cha, khung done/re-ask/output chung + as_task() tạo Celery task
     registry.py   # SPEC-driven: derive UNITS/TASK_BY_AGENT/CATEGORIES/UNIT_IDS/QUEUES; điểm sửa duy nhất khi thêm tool
   shared/
     celery_app.py # Celery app + routing node.<name> -> queue:<name>; nhánh eager

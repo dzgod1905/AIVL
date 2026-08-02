@@ -45,7 +45,7 @@ services:
       - "${API_BIND:-127.0.0.1}:8001:8001"
     environment:
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
-      - ORCH_DATABASE_URL=postgresql://orch:${ORCH_DB_PASSWORD}@orchestrator-db:5432/orchestrator
+      - ORCH_DATABASE_URL=${ORCH_DATABASE_URL:-postgresql://orch:${ORCH_DB_PASSWORD}@orchestrator-db:5432/orchestrator}
       - SQLITE_PATH=/data/orchestrator.db
       - AUTOMATION_SERVER_URL=${AUTOMATION_SERVER_URL:?set AUTOMATION_SERVER_URL}
       - ORCH_API_TOKEN=${ORCH_API_TOKEN:?set ORCH_API_TOKEN}
@@ -69,10 +69,10 @@ services:
   workers:
     build: .
     environment:
-      # Workers only run agent tasks (ai_agent, excel_reader). They talk to
+      # Workers only run agent tasks (ai_agent, testcase_reader). They talk to
       # redis + the DB; they never serve HTTP nor call automation-server.
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
-      - ORCH_DATABASE_URL=postgresql://orch:${ORCH_DB_PASSWORD}@orchestrator-db:5432/orchestrator
+      - ORCH_DATABASE_URL=${ORCH_DATABASE_URL:-postgresql://orch:${ORCH_DB_PASSWORD}@orchestrator-db:5432/orchestrator}
       - SQLITE_PATH=/data/orchestrator.db
       # Sized so the task pool never bottlenecks the api's two gates.
       - SESSION_CONCURRENCY=${SESSION_CONCURRENCY:-1}

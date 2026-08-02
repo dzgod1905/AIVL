@@ -11,12 +11,17 @@ Terms:
   `parser`). Just a label; every unit still runs through the same Celery path
   (`unitType` stays `"ai_agent"`).
 
-The design is **self-describing**: each tool module carries a `SPEC` dict, and
-`node/registry.py` derives everything else from it - the `/catalog` listing,
-Celery queue routing, the worker's queue set, the task dispatch map, category
-grouping, and the `POST /runs` validation set. So adding a tool is **one new file
-plus one line** in the registry. No edits to `orchestrator/app.py`,
-`shared/config.py`, `shared/celery_app.py`, `worker.sh`, or the compose files.
+The design is **class-based and self-describing**: each tool is a `BaseNode`
+subclass carrying a `SPEC` dict, and `node/registry.py` derives everything else
+from it - the `/catalog` listing, Celery queue routing, the worker's queue set,
+the task dispatch map, category grouping, and the `POST /runs` validation set. So
+adding a tool is **one new file plus one line** in the registry. No edits to
+`orchestrator/app.py`, `shared/config.py`, `shared/celery_app.py`, `worker.sh`,
+or the compose files.
+
+`node/base.py` holds the shared behavior: unpacking the payload, the done /
+re-ask rule, and wrapping the envelope. A tool only writes what is specific to
+it - usually just `build_output`.
 
 ---
 
@@ -37,16 +42,18 @@ Reuse the existing package if the category already exists, and skip this step.
 Fastest start: copy `node/_template.py` (an inert, fully commented skeleton) to
 `node/<category>/<tool>.py` and fill it in.
 
-`node/<category>/<tool>.py`. Every tool shares the `node.base.run_step` helper,
-declares a module-level `SPEC`, and registers a Celery task named `node.<id>`
-where `id` equals `NAME` and `SPEC["id"]`.
+`node/<category>/<tool>.py`. Every tool is a `node.base.BaseNode` subclass with
+class attributes `NAME` and `SPEC`, where `NAME == SPEC["id"]` and the Celery task
+is `node.<NAME>` (created by the registry, not by a decorator you write).
 
-Two kinds of tool:
+Two kinds of tool, selected by `ALWAYS_DONE`:
 
 - **Code tool** (deterministic, e.g. a parser): finishes on the first attempt,
-  pass `always_done=True`.
+  `ALWAYS_DONE = True`.
 - **AI-style tool**: may report `done=false` a few times before finishing
-  (simulates long-running); leave `always_done` as its default `False`.
+  (simulates long-running); leave `ALWAYS_DONE` at its default `False`. If one
+  invocation genuinely finished early, set `self.force_done = True` inside
+  `build_output`.
 
 Minimal code tool:
 
@@ -56,45 +63,65 @@ from __future__ import annotations
 
 from typing import Any
 
-from shared.celery_app import celery_app
-from node.base import run_step
-
-NAME = "<tool>"
-
-# Self-describing catalog entry. registry.py derives catalog/routing/queues/task
-# map/grouping from this. id MUST equal NAME (and the task suffix node.<id>).
-SPEC = {
-    "id": NAME,
-    "name": "<Display name>",
-    "category": "<category>",
-    "description": "Shown to the user in the builder.",
-    "outputSchema": {"type": "object", "additionalProperties": True},
-    "params": [  # user-configurable settings; see "Config params" below
-        {"key": "mode", "label": "Mode", "type": "enum",
-         "options": ["fast", "full"], "default": "fast", "required": True},
-        {"key": "limit", "label": "Row limit", "type": "number", "default": 0},
-    ],
-}
+from node.base import BaseNode
 
 
-def _build_output(input_obj: dict[str, Any], conf: dict[str, Any], attempt: int) -> dict[str, Any]:
-    # Shape the step's "output". Read input_obj (the input the step received)
-    # and conf (the user's per-step config, i.e. the SPEC params above).
-    return {"mode": conf.get("mode", "fast"), "result": "..."}
+class <Tool>Node(BaseNode):
+    NAME = "<tool>"
 
+    # Self-describing catalog entry. registry.py derives catalog/routing/queues/
+    # task map/grouping from this. id MUST equal NAME (and the task suffix).
+    SPEC = {
+        "id": NAME,
+        "name": "<Display name>",
+        "category": "<category>",
+        "description": "Shown to the user in the builder.",
+        "outputSchema": {"type": "object", "additionalProperties": True},
+        "params": [  # user-configurable settings; see "Config params" below
+            {"key": "mode", "label": "Mode", "type": "enum",
+             "options": ["fast", "full"], "default": "fast", "required": True},
+            {"key": "limit", "label": "Row limit", "type": "number", "default": 0},
+        ],
+    }
 
-@celery_app.task(name="node.<tool>")
-def run(payload: dict[str, Any]) -> dict[str, Any]:
-    return run_step(NAME, payload, _build_output, always_done=True)
+    ALWAYS_DONE = True
+
+    def build_output(self, input_obj: dict[str, Any], conf: dict[str, Any],
+                     attempt: int) -> dict[str, Any]:
+        # Shape the step's "output". Read input_obj (the input the step received)
+        # and conf (the user's per-step config, i.e. the SPEC params above).
+        return {"mode": conf.get("mode", "fast"), "result": "..."}
 ```
 
 Notes:
 
-- `payload` has `input`, `attempt`, `config`. `run_step` unpacks them and wraps
-  the result as `{ input, agent, done, attempt, output }` - you do not set `done`
-  yourself.
+- `payload` has `input`, `attempt`, `config`. `BaseNode.run` unpacks them and
+  wraps the result as `{ input, agent, done, attempt, output }` - you do not set
+  `done` yourself.
+- One node instance per invocation, so instance state is safe and never shared
+  between runs.
+- Override more only when you need to: `is_done` (a different completion rule) or
+  `run` (a different envelope). Everything else is inherited.
 - Reference implementations: `node/parser/excel_reader.py` (code tool) and
   `node/ai_agent/ai_agent.py` (AI tool with a real key pool).
+
+### 2c. Inheriting from an existing tool
+
+Because tools are classes, a variant is a subclass that changes one piece and
+reuses the rest - new `NAME`/`SPEC`, everything else inherited:
+
+```python
+class GeminiAgentNode(AiAgentNode):
+    NAME = "gemini_agent"
+    SPEC = {**AiAgentNode.SPEC, "id": NAME, "name": "Gemini Agent"}
+
+    def call_entry(self, entry, system_prompt, user_prompt) -> str:
+        ...  # different wire format; prompt resolution + key rotation inherited
+```
+
+Useful override points on the shipped nodes: `AiAgentNode.resolve_prompts`,
+`call_entry` / `call_anthropic` / `call_openai`, `dummy_output`;
+`ExcelReaderNode.read_sheet`, `parse`, `SAMPLE_SHEETS`.
 
 ### 2b. Config params (user settings)
 
@@ -129,16 +156,17 @@ the step input.
 
 ### 3. Register it (the one line)
 
-`node/registry.py`: import the module and append it to `_MODULES`.
+`node/registry.py`: import the class and append it to `_NODES`.
 
 ```python
-from node.<category> import <tool>          # add import
+from node.<category>.<tool> import <Tool>Node                    # add import
 
-_MODULES: list[ModuleType] = [ai_agent, excel_reader, <tool>]   # append here
+_NODES: list[type[BaseNode]] = [AiAgentNode, ExcelReaderNode, <Tool>Node]  # append
 ```
 
 That is the only edit. `UNITS`, `TASK_BY_AGENT`, `CATEGORIES`, `UNIT_IDS` and
-`QUEUES` all rebuild from `SPEC` on import.
+`QUEUES` all rebuild from `SPEC` on import, and `<Tool>Node.as_task()` registers
+the Celery task `node.<tool>` at the same time.
 
 ### 4. (Optional) nice category label in the UI
 
@@ -179,8 +207,8 @@ Because routing and queues come from the task name and the registry, a new
 Add a **tool** (existing category):
 
 - [ ] Copy `node/_template.py` to `node/<category>/<tool>.py`
-- [ ] Set `SPEC` (`id == NAME`), `params`, `_build_output`, and `@celery_app.task(name="node.<tool>")`
-- [ ] `node/registry.py`: one import + append to `_MODULES`
+- [ ] Rename the class; set `NAME`, `SPEC` (`id == NAME`), `params`, `ALWAYS_DONE`, `build_output`
+- [ ] `node/registry.py`: one import + append to `_NODES`
 
 Add a **new category** too:
 

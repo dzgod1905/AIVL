@@ -933,9 +933,10 @@ function StepEditor({
 
       {isParser && (
         <div className="muted" style={{ marginTop: 6 }}>
-          Reads the Excel file into one JSON (<code>output.sheets</code>,{" "}
-          <code>output.total_rows</code>). Set <b>Take input from</b> to{" "}
-          <b>session</b> in Settings below to feed it the file uploaded in the chat.
+          Reads test cases out of the Excel sheet (<code>output.cases</code>,{" "}
+          <code>output.case_count</code>) and saves them to the database. Set{" "}
+          <b>Take input from</b> to <b>session</b> in Settings below to feed it the
+          file uploaded in the chat.
         </div>
       )}
 

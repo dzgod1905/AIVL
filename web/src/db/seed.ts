@@ -3,7 +3,7 @@
  * Run: DATABASE_URL=... npm run db:seed  (after db:push)
  *
  * Uses only the units the orchestrator catalog actually serves (derived from
- * each tool's SPEC in ai-multi-agent/node/registry.py): `excel_reader` (parser)
+ * each tool's SPEC in ai-multi-agent/node/registry.py): `testcase_reader` (parser)
  * and `ai_agent` (prompt runner). Any other unitId is rejected by POST /runs.
  */
 import "dotenv/config";
@@ -11,7 +11,7 @@ import { db, schema } from "./index";
 
 type Step = {
   stepKey: string;
-  unitId: "ai_agent" | "excel_reader";
+  unitId: "ai_agent" | "testcase_reader";
   humanInvolved?: boolean;
   dependsOn?: string[];
   promptTemplate?: string;
@@ -45,7 +45,7 @@ async function main() {
   // A. Linear with human pause. The AI step re-asks once (simulate_incomplete
   //    default 1) then pauses for human review before the run completes.
   await seedWorkflow("Demo Linear (human pause)", [
-    { stepKey: "excel", unitId: "excel_reader", config: { take_input_from: "session" } },
+    { stepKey: "excel", unitId: "testcase_reader", config: { take_input_from: "session" } },
     {
       stepKey: "summary",
       unitId: "ai_agent",
@@ -57,7 +57,7 @@ async function main() {
 
   // B. Chain: parse -> plan -> report, each AI step references the prior output.
   await seedWorkflow("Demo Chain (parse -> plan -> report)", [
-    { stepKey: "excel", unitId: "excel_reader", config: { take_input_from: "session" } },
+    { stepKey: "excel", unitId: "testcase_reader", config: { take_input_from: "session" } },
     {
       stepKey: "plan",
       unitId: "ai_agent",
@@ -86,7 +86,7 @@ async function main() {
   // D. Timeout: the AI step is stuck (always done=false) -> failed at
   //    maxAttempts / timeoutSec (proves the re-ask loop does not hang).
   await seedWorkflow("Demo Timeout (stuck agent)", [
-    { stepKey: "excel", unitId: "excel_reader", config: { take_input_from: "session" } },
+    { stepKey: "excel", unitId: "testcase_reader", config: { take_input_from: "session" } },
     {
       stepKey: "stuck",
       unitId: "ai_agent",
