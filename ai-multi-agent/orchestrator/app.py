@@ -22,7 +22,9 @@ from fastapi.responses import StreamingResponse
 
 from shared import config, db
 from shared.schemas import CreateRunRequest, RunView
-from orchestrator.engine import engine, R_DONE, R_FAILED
+from orchestrator.engine import (
+    engine, R_ACTIVE, R_DONE, R_FAILED, R_INTERRUPTED, R_PAUSED,
+)
 from orchestrator.events import bus
 from node.registry import UNITS, UNIT_IDS
 
@@ -61,6 +63,13 @@ if not config.API_TOKEN:
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
+    # Runs live in the engine's memory, so a restart leaves rows claiming to be
+    # running with no thread behind them. Park them as `interrupted` (and rewind
+    # the step that was cut off) so the UI can offer a Continue button instead of
+    # polling a run that will never move again.
+    orphans = db.interrupt_orphan_runs(R_INTERRUPTED, R_ACTIVE)
+    if orphans:
+        log.warning("%s run(s) interrupted by a restart, awaiting resume", orphans)
 
 
 # ---- catalog (units grouped by category) ----------------------------------
@@ -121,8 +130,20 @@ def create_run(req: CreateRunRequest):
 @app.get("/runs/{run_id}", response_model=RunView)
 def get_run(run_id: str):
     run = engine.get_run(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="unknown runId")
+    if run is not None:
+        # Snapshot the run status BEFORE reading the steps. Reading it after
+        # would report a status newer than the rows it is returned with (the DB
+        # read takes time, and the run can finish during it), so a poller could
+        # see status="done" next to a step still marked "running".
+        status = run.status
+    else:
+        # Not in memory: either a run from before a restart, or an unknown id.
+        # Falling back to the row is what lets the UI show an interrupted run and
+        # its finished steps instead of a bare 404.
+        row = db.get_run(run_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="unknown runId")
+        status = row["status"]
     steps = db.get_steps(run_id)
     step_views = [
         {
@@ -136,14 +157,18 @@ def get_run(run_id: str):
         }
         for s in steps
     ]
-    return {"status": run.status, "steps": step_views}
+    return {"status": status, "steps": step_views}
 
 
 @app.post("/runs/{run_id}/resume")
 def resume_run(run_id: str):
+    """Continue a run that is waiting: paused_for_human, or interrupted by a
+    restart (rebuilt from the database, finished steps kept)."""
     ok = engine.resume(run_id)
     if not ok:
-        raise HTTPException(status_code=409, detail="run not paused_for_human or unknown")
+        raise HTTPException(
+            status_code=409,
+            detail=f"run is not {R_PAUSED} or {R_INTERRUPTED}, or is unknown")
     return {"ok": True}
 
 

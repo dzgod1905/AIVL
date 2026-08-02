@@ -49,6 +49,68 @@ celery_app.conf.update(
     result_expires=3600,
 )
 
+# ---- bounded waits (see shared/config.py for the reasoning) ---------------
+# Without these, a dead or half-open Redis turns send_task()/AsyncResult.get()
+# into an unbounded block inside the orchestrator's run thread. With them, the
+# same outage surfaces as an exception the dispatcher can classify and fail on.
+#
+# Socket deadlines are safe everywhere: they cap ONE read/connect attempt, not
+# the number of attempts.
+celery_app.conf.update(
+    # kombu's redis transport (broker side).
+    broker_transport_options={
+        "socket_connect_timeout": config.BROKER_CONNECT_TIMEOUT_SEC,
+        "socket_timeout": config.BROKER_SOCKET_TIMEOUT_SEC,
+        "retry_on_timeout": True,
+        "health_check_interval": 30,
+    },
+    # result backend (also Redis). celery's own default socket_timeout is 120s,
+    # longer than most steps' whole timeoutSec.
+    redis_socket_connect_timeout=config.BROKER_CONNECT_TIMEOUT_SEC,
+    redis_socket_timeout=config.RESULT_SOCKET_TIMEOUT_SEC,
+    redis_retry_on_timeout=True,
+)
+
+# The retry BUDGET differs by role, so it is not set globally.
+#   consumer (worker.sh sets CELERY_ROLE=worker): a worker's job is to outlive
+#     broker outages. Giving up would exit the process, and compose declares no
+#     restart policy, so it would stay dead. Keep celery's retry-forever.
+#   publisher (the orchestrator API): dispatch happens on a run's own thread and
+#     an unbounded reconnect freezes that run - and, through the admission gate,
+#     everything queued behind it. Bound it, let the error surface, and let
+#     dispatch.py classify it as broker_unavailable.
+if os.getenv("CELERY_ROLE") != "worker":
+    _retry_policy = {
+        "max_retries": config.BROKER_MAX_RETRIES,
+        "interval_start": 0,
+        "interval_step": 0.5,
+        "interval_max": 2,
+    }
+    celery_app.conf.update(
+        # total seconds spent (re)connecting before a publish raises
+        broker_connection_timeout=config.BROKER_CONNECT_TIMEOUT_SEC,
+        broker_connection_retry_on_startup=True,
+        broker_connection_max_retries=config.BROKER_MAX_RETRIES,
+        # bounds the reconnect loop inside Connection.default_channel(), which
+        # is what send_task() goes through when the pooled connection is dead
+        broker_transport_options={**celery_app.conf.broker_transport_options,
+                                  **_retry_policy},
+        # bounds re-publishing one task message
+        task_publish_retry=True,
+        task_publish_retry_policy=_retry_policy,
+        # The RESULT backend has a retry loop of its own (default 20 attempts)
+        # and send_task() enters it: RedisBackend.on_task_call subscribes to the
+        # new task's pubsub channel. Leaving it at the default means a Redis
+        # outage blocks the publishing thread for ~20 x (connect timeout), which
+        # dwarfs any step's timeoutSec. Only the publisher is bounded here; a
+        # worker storing a result must keep trying.
+        result_backend_transport_options={
+            **celery_app.conf.result_backend_transport_options,
+            "retry_policy": {**_retry_policy,
+                             "max_retries": config.RESULT_MAX_RETRIES},
+        },
+    )
+
 # ---- eager fallback (no Redis / no separate workers) ----------------------
 # Set CELERY_EAGER=1 to run agents in-process, dispatched inline by the
 # orchestrator. Lets the whole backend run with just the two FastAPI servers

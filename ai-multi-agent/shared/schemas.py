@@ -29,7 +29,9 @@ class StepSpec(BaseModel):
 class CreateRunRequest(BaseModel):
     workflowId: str | None = None
     input: dict[str, Any] = Field(default_factory=dict)
-    steps: list[StepSpec]
+    # At least one step. A run with no steps would go straight to `done` and
+    # report success for work that never happened.
+    steps: list[StepSpec] = Field(min_length=1)
 
 
 class StepView(BaseModel):
