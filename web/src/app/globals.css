@@ -41,6 +41,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .badge.done { color: var(--ok); border-color: var(--ok); }
 .badge.failed { color: var(--err); border-color: var(--err); }
 .badge.paused_for_human { color: var(--warn); border-color: var(--warn); }
+/* cut off by a restart: waiting for a human, like a pause, not an error */
+.badge.interrupted { color: var(--warn); border-color: var(--warn); }
 pre { background: #0d1020; border: 1px solid var(--border); border-radius: 6px;
   padding: 10px; overflow: auto; font-size: 12px; }
 .muted { color: var(--muted); font-size: 12px; }

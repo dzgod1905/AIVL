@@ -45,6 +45,9 @@ export default function SessionPage({ params }: { params: { id: string } }) {
   const [runId, setRunId] = useState<string | null>(null);
   const [pausedStep, setPausedStep] = useState<string | null>(null);
   const [stepOutputs, setStepOutputs] = useState<Record<string, unknown>>({});
+  // Set when a run was cut off by an orchestrator restart. It has no scheduler
+  // thread any more, so nothing will move until the user presses Continue.
+  const [interrupted, setInterrupted] = useState<string | null>(null);
 
   const esRef = useRef<EventSource | null>(null);
   const idRef = useRef(0);
@@ -111,9 +114,11 @@ export default function SessionPage({ params }: { params: { id: string } }) {
       const f = typeof inp.file === "string" ? inp.file : undefined;
       push({ role: "user", text: req || "(no text)", file: f });
 
-      // The web DB's workflow_runs.status is only ever "running" (never updated
-      // after the run ends). The orchestrator is the source of truth, so read the
-      // live status from GET /runs/{id} and branch on THAT, not run.status.
+      // The orchestrator is the source of truth for a run's status; the web row
+      // is a cache. Read the live status from GET /runs/{id}, branch on THAT,
+      // and write it back so the session lists stop showing finished runs as
+      // running (a run that ended while nobody had the page open is reconciled
+      // exactly here).
       let data: RunView;
       try {
         data = (await fetch(`/api/runs/${run.orchestratorRunId}`, { cache: "no-store" }).then((r) =>
@@ -123,11 +128,21 @@ export default function SessionPage({ params }: { params: { id: string } }) {
         pushStatus(`failed to load run ${run.orchestratorRunId}`);
         continue;
       }
+      if (data.status && data.status !== run.status) {
+        syncStatus(run.orchestratorRunId, data.status);
+      }
 
       lastStatus = {};
       for (const st of data.steps ?? []) lastStatus[st.stepKey] = st.status;
 
-      if (data.status === "running" || data.status === "paused_for_human") {
+      if (data.status === "interrupted") {
+        // Cut off by a restart. The finished steps are kept; the step that was
+        // running was rewound, so Continue re-executes from there.
+        setRunId(run.orchestratorRunId);
+        setInterrupted(run.orchestratorRunId);
+        push({ role: "assistant", steps: data.steps ?? [], status: data.status });
+        pushStatus("run interrupted by an orchestrator restart - press Continue to resume");
+      } else if (data.status === "running" || data.status === "paused_for_human") {
         setRunning(true);
         setRunId(run.orchestratorRunId);
         if (data.status === "paused_for_human") {
@@ -154,6 +169,15 @@ export default function SessionPage({ params }: { params: { id: string } }) {
 
   function push(m: MsgInput) {
     setMsgs((prev) => [...prev, { ...m, id: ++idRef.current } as Msg]);
+  }
+  // Refresh the web's cached copy of a run status. Fire-and-forget: it only
+  // feeds the session lists, so a failure must never interrupt the chat.
+  function syncStatus(id: string, status: string) {
+    fetch(`/api/runs/${id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status }),
+    }).catch(() => { /* cache only */ });
   }
   function pushStatus(t: string) {
     push({ role: "status", text: t });
@@ -199,6 +223,7 @@ export default function SessionPage({ params }: { params: { id: string } }) {
         pushStatus(`${e.stepKey} -> re-ask (attempt ${e.attempt})`);
       } else if (type === "run_status") {
         const status = e.status as string;
+        syncStatus(id, status);
         if (status === "paused_for_human") {
           const ps = (e.pausedStep as string) ?? null;
           setPausedStep(ps);
@@ -216,6 +241,7 @@ export default function SessionPage({ params }: { params: { id: string } }) {
   }
 
   async function finalize(id: string, status: string) {
+    syncStatus(id, status);
     try {
       const r = await fetch(`/api/runs/${id}`, { cache: "no-store" });
       const data = (await r.json()) as RunView;
@@ -243,7 +269,7 @@ export default function SessionPage({ params }: { params: { id: string } }) {
       input.file = file.name;
       input.fileSize = file.size;
       try {
-        input.file_b64 = await readB64(file); // real bytes for excel_reader
+        input.file_b64 = await readB64(file); // real bytes for testcase_reader
       } catch {
         pushStatus("failed to read attached file");
         setRunning(false);
@@ -255,6 +281,9 @@ export default function SessionPage({ params }: { params: { id: string } }) {
     if (fileInputRef.current) fileInputRef.current.value = "";
     setStepOutputs({});
     setStepStatus({});
+    // Starting a new run replaces runId, so an older interrupted run can no
+    // longer be the Continue target. Sending is the user declining to resume it.
+    setInterrupted(null);
     setRunning(true);
 
     try {
@@ -280,9 +309,23 @@ export default function SessionPage({ params }: { params: { id: string } }) {
 
   async function resume() {
     if (!runId) return;
+    const id = runId;
+    const wasInterrupted = interrupted === id;
     pushStatus("continue -> resuming");
     setPausedStep(null);
-    await fetch(`/api/runs/${runId}/resume`, { method: "POST" });
+    const r = await fetch(`/api/runs/${id}/resume`, { method: "POST" });
+    if (!r.ok) {
+      pushStatus(`resume rejected (${r.status})`);
+      return;
+    }
+    setInterrupted(null);
+    syncStatus(id, "running");
+    if (wasInterrupted) {
+      // The run was rebuilt in a fresh scheduler thread, so there is a live
+      // event stream again; a paused run never lost one.
+      setRunning(true);
+      startSSE(id);
+    }
   }
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -299,6 +342,7 @@ export default function SessionPage({ params }: { params: { id: string } }) {
         {wfName && <span className="muted" style={{ fontSize: 13 }}>({wfName})</span>}{" "}
         {running && <span className="badge running">running</span>}
         {pausedStep && <span className="badge paused_for_human">paused</span>}
+        {interrupted && <span className="badge interrupted">interrupted</span>}
       </h1>
       <p className="muted">
         Type a message and/or attach a file, then press Enter to start the
@@ -328,6 +372,17 @@ export default function SessionPage({ params }: { params: { id: string } }) {
               return <AssistantMsg key={m.id} steps={m.steps} status={m.status} />;
             })}
           </div>
+
+          {interrupted && (
+            <div className="card" style={{ borderColor: "var(--warn)", marginTop: 10 }}>
+              <p className="muted" style={{ margin: "0 0 8px" }}>
+                The orchestrator restarted while this run was in progress. Steps
+                already finished are kept; Continue picks up at the step that was
+                cut off.
+              </p>
+              <button onClick={resume}>Continue</button>
+            </div>
+          )}
 
           {pausedStep && runId && (
             <div className="card" style={{ borderColor: "var(--warn)", marginTop: 10 }}>

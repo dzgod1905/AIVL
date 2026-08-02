@@ -25,7 +25,7 @@ AUTOMATION_SERVER_URL = os.getenv("AUTOMATION_SERVER_URL", "http://localhost:800
 API_TOKEN = os.getenv("ORCH_API_TOKEN", "").strip()
 AUTOMATION_API_TOKEN = os.getenv("AUTOMATION_API_TOKEN", "").strip()
 
-# Max decoded size of an uploaded .xlsx (bytes). Guards excel_reader against
+# Max decoded size of an uploaded .xlsx (bytes). Guards testcase_reader against
 # zip-bomb / oversized uploads that would OOM a worker. Default 10 MiB.
 MAX_XLSX_BYTES = int(os.getenv("MAX_XLSX_BYTES", str(10 * 1024 * 1024)))
 
@@ -37,6 +37,38 @@ DEFAULT_MAX_ATTEMPTS = int(os.getenv("DEFAULT_MAX_ATTEMPTS", "5"))
 
 # Delay between re-asks when an agent reports done=false.
 REASK_DELAY_SEC = float(os.getenv("REASK_DELAY_SEC", "0.5"))
+
+# ---- broker / result-backend deadlines ------------------------------------
+# Celery's defaults are built for a worker that may legitimately wait forever
+# for its broker; the orchestrator is not that. It dispatches from a run's own
+# thread, so an unbounded wait freezes ONE run (and, through the admission gate,
+# every run queued behind it) with no way out. Each knob below caps a wait that
+# is otherwise unbounded or effectively so:
+#   BROKER_CONNECT_TIMEOUT_SEC  total seconds spent (re)connecting to Redis
+#                               before send_task raises. Default: 4s but with
+#                               unlimited retries in the worker's case.
+#   BROKER_MAX_RETRIES          reconnection attempts inside that window.
+#                               Celery default 100.
+#   BROKER_SOCKET_TIMEOUT_SEC   read/write deadline on the broker socket. No
+#                               default -> a half-open connection blocks
+#                               forever.
+#   RESULT_SOCKET_TIMEOUT_SEC   same for the result backend. Celery default is
+#                               120s, which is longer than most steps' whole
+#                               timeoutSec.
+#   RESULT_MAX_RETRIES          reconnection attempts of the RESULT backend.
+#                               Celery's default is 20, each preceded by a full
+#                               connect attempt, and send_task() itself goes
+#                               through it (RedisBackend.on_task_call subscribes
+#                               to the task's pubsub channel). That loop, not the
+#                               broker, is what made a Redis outage block the
+#                               dispatching thread for minutes.
+# Publishing a task is idempotent from our side (a fresh task id per attempt),
+# so a bounded publish retry is safe.
+BROKER_CONNECT_TIMEOUT_SEC = float(os.getenv("BROKER_CONNECT_TIMEOUT_SEC", "5"))
+BROKER_MAX_RETRIES = int(os.getenv("BROKER_MAX_RETRIES", "2"))
+BROKER_SOCKET_TIMEOUT_SEC = float(os.getenv("BROKER_SOCKET_TIMEOUT_SEC", "10"))
+RESULT_SOCKET_TIMEOUT_SEC = float(os.getenv("RESULT_SOCKET_TIMEOUT_SEC", "15"))
+RESULT_MAX_RETRIES = int(os.getenv("RESULT_MAX_RETRIES", "0"))
 
 
 # Orchestrator concurrency gates (they live in the engine, i.e. the API process).

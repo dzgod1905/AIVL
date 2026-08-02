@@ -7,6 +7,11 @@
 # active run uses at most one task slot at a time).
 set -e
 
+# Tells shared/celery_app.py this process CONSUMES tasks. A consumer must
+# survive a broker outage and reconnect for as long as it takes; only the
+# orchestrator's publish path gets the short, bounded retry budget.
+export CELERY_ROLE=worker
+
 QUEUES=$(python -c "from node.registry import QUEUES; print(','.join(QUEUES))")
 POOL=$(( ${WORKFLOW_CONCURRENCY:-1} * ${SESSION_CONCURRENCY:-1} ))
 
