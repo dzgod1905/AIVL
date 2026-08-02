@@ -53,3 +53,25 @@ export const workflowRuns = pgTable("workflow_runs", {
   status: text("status").notNull().default("running"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
+
+export const knowledge = pgTable("knowledge", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    agentType: text("agent_type").notNull(),
+    category: text("category").array().notNull().default([]),
+    action: text("action").notNull(),
+    description: text("description").notNull(),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", {
+        withTimezone: true,
+    })
+        .defaultNow()
+        .notNull(),
+    updatedAt: timestamp("updated_at", {
+        withTimezone: true,
+    })
+        .defaultNow()
+        .notNull(),
+    deletedAt: timestamp("deleted_at", {
+        withTimezone: true,
+    }),
+});
