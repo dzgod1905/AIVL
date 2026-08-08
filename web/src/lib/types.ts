@@ -25,6 +25,9 @@ export interface CatalogUnit {
   inputSchema: Record<string, unknown>;
   outputSchema: Record<string, unknown>;
   params: ParamSpec[]; // from each tool's SPEC; drives the generic config UI
+  // per-unit step defaults from SPEC["defaults"] (long-running units like
+  // ui_navigator declare a bigger timeoutSec than the builder's global 30s)
+  defaults?: { timeoutSec?: number; maxAttempts?: number };
   configurable: boolean;
   source: UnitSource; // added by /api/catalog
 }

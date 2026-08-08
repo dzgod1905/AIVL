@@ -1,0 +1,6 @@
+Test Case: TC_CONN_003 - Bat ket noi Bluetooth
+Precondition: Xe o man hinh Home; Bluetooth dang tat
+Steps:
+1. Mo Settings -> Man hinh Settings hien thi
+2. Bat Bluetooth -> Bluetooth ON
+Expected result: Bluetooth bat, icon hien thi tren status bar

@@ -21,9 +21,20 @@ from types import ModuleType
 
 from node.ai_agent import ai_agent
 from node.parser import excel_reader
+from node.vision import tc_parser
+from node.vision import ui_detector
+from node.vision import ui_navigator
+from node.vision import report_generator
+from node.vision import ui_planner
+from node.vision import ui_executor
+from node.vision import ui_verifier
+from node.vision import ui_healer
 
 # The single edit point: list every tool module here (one line per tool).
-_MODULES: list[ModuleType] = [ai_agent, excel_reader]
+_MODULES: list[ModuleType] = [ai_agent, excel_reader,
+                              tc_parser, ui_detector, ui_navigator,
+                              report_generator, ui_planner, ui_executor,
+                              ui_verifier, ui_healer]
 
 # ---- derived tables (do not edit by hand) ---------------------------------
 UNITS: list[dict] = []                     # catalog specs

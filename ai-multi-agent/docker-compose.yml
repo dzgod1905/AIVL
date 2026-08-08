@@ -57,6 +57,14 @@ services:
       - WORKFLOW_CONCURRENCY=${WORKFLOW_CONCURRENCY:-1}
       # Optional: real ai_agent LLM calls (empty => dummy). Eager path runs here.
       - AI_AGENT_KEYS=${AI_AGENT_KEYS:-}
+      # Vision runs write evidence here; shared with workers AND served back
+      # via GET /artifacts (report.html links in the web depend on this path
+      # being the same in both containers).
+      - ARTIFACTS_DIR=/data/artifacts
+      - VISION_DETECTOR=${VISION_DETECTOR:-auto}
+      - VISION_OCR=${VISION_OCR:-auto}
+      - PLANNER_MODE=${PLANNER_MODE:-auto}
+      - RTDETR_MODEL=${RTDETR_MODEL:-}
     volumes:
       - agent-data:/data
     depends_on:
@@ -69,16 +77,25 @@ services:
   workers:
     build: .
     environment:
-      # Workers only run agent tasks (ai_agent, excel_reader). They talk to
-      # redis + the DB; they never serve HTTP nor call automation-server.
+      # Workers run the agent tasks. The vision units (ui_navigator, ...) DO
+      # call the automation-server device gateway from here in broker mode.
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
       - ORCH_DATABASE_URL=postgresql://orch:${ORCH_DB_PASSWORD}@orchestrator-db:5432/orchestrator
       - SQLITE_PATH=/data/orchestrator.db
+      - AUTOMATION_SERVER_URL=${AUTOMATION_SERVER_URL:?set AUTOMATION_SERVER_URL}
+      - AUTOMATION_API_TOKEN=${AUTOMATION_API_TOKEN:?set AUTOMATION_API_TOKEN}
       # Sized so the task pool never bottlenecks the api's two gates.
       - SESSION_CONCURRENCY=${SESSION_CONCURRENCY:-1}
       - WORKFLOW_CONCURRENCY=${WORKFLOW_CONCURRENCY:-1}
       # Optional: real ai_agent LLM calls (empty => dummy). Broker path runs here.
       - AI_AGENT_KEYS=${AI_AGENT_KEYS:-}
+      # Same shared path as the api: navigator writes evidence on a worker,
+      # the api serves it over GET /artifacts.
+      - ARTIFACTS_DIR=/data/artifacts
+      - VISION_DETECTOR=${VISION_DETECTOR:-auto}
+      - VISION_OCR=${VISION_OCR:-auto}
+      - PLANNER_MODE=${PLANNER_MODE:-auto}
+      - RTDETR_MODEL=${RTDETR_MODEL:-}
     volumes:
       - agent-data:/data
     depends_on:

@@ -19,3 +19,5 @@ node_modules/
 # Secrets / keys (never commit)
 *.key
 *.pem
+ai-multi-agent/artifacts/*
+ai-multi-agent/tests/*

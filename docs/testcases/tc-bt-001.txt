@@ -1,0 +1,6 @@
+Test Case: TC_BT_001 - Tắt Bluetooth trên thiết bị
+Precondition: Thiết bị đang ở màn hình Home
+Steps:
+1. Mở Cài đặt -> Màn hình Cài đặt được mở ra
+2. Ấn vào Bluetooth -> Màn hình Bluetooth hiện ra
+3. Tắt Bluetooth -> Bluetooth được tắt thành công

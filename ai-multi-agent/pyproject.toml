@@ -1,7 +1,7 @@
 [project]
 name = "ai-multi-agent"
-version = "0.1.0"
-description = "Orchestrator (coordinator agent) + unit tasks (ai_agent, excel_reader) on Celery/Redis"
+version = "0.2.0"
+description = "Orchestrator (coordinator agent) + unit tasks (ai_agent, excel_reader, vision UI navigation agents) on Celery/Redis"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110",
@@ -13,6 +13,27 @@ dependencies = [
     "openpyxl>=3.1",
     "psycopg[binary]>=3.1",
     "psycopg-pool>=3.2",
+    # vision agent core (light): screenshots, SoM drawing, pixel diff
+    "pillow>=10.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+# classical-CV detector backend (heuristic) - recommended for dev/demo
+cv = ["opencv-python-headless>=4.9"]
+# OCR backends (pick one; paddle is more accurate on UI text)
+ocr = ["pytesseract>=0.3.10"]
+# pinned <3: PaddleOCR 3.x changed the constructor/ocr() API incompatibly
+paddle = ["paddleocr>=2.7,<3", "paddlepaddle>=2.6"]
+# tests (ai-multi-agent/tests)
+dev = ["pytest>=8.0"]
+# the DETR track: fine-tune + run RT-DETR (GPU/Colab recommended)
+detr = [
+    "torch>=2.2",
+    "transformers>=4.45",
+    "albumentations>=1.4",
+    "supervision>=0.20",
+    "pycocotools>=2.0.7",
 ]
 
 [tool.uv]

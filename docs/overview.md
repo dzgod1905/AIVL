@@ -327,7 +327,7 @@ terminal (api + worker + web). Dài và dễ lệch env hơn Docker.
 
 ```bash
 curl http://localhost:8001/health     # {"ok":true}
-curl http://localhost:8001/catalog    # 2 unit: ai_agent, excel_reader
+curl http://localhost:8001/catalog    # 6 unit: ai_agent, excel_reader, tc_parser, ui_detector, ui_navigator, report_generator
 curl http://localhost:8001/agents     # busy/idle từng agent
 
 # Chạy thử 1 run 2 bước qua REST

@@ -1,0 +1,10 @@
+Test Case: TC_MEDIA_002 - Phat nhac va chinh am luong
+Tien dieu kien: Xe dang o man hinh Home
+Cac buoc:
+1. Mo man hinh Media
+   Ket qua mong doi: Man hinh Media hien thi
+2. Phat nhac
+   Ket qua mong doi: Now Playing
+3. Mo Settings | Man hinh Settings hien thi
+4. Tang am luong 2 nac
+Ket qua cuoi cung: Nhac dang phat, am luong tang 2 muc

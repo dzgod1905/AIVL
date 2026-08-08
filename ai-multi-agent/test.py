@@ -1,0 +1,1 @@
+from vision.navigator import run_navigation; from vision import artifacts; tc = {"goal": "Test ADB", "steps": [{"instruction": "Mo Cai Dat"}]}; run_dir = artifacts.new_run_dir(); res = run_navigation(tc, {}, run_dir=run_dir, suite_index=0); print(res["final_outcome"])

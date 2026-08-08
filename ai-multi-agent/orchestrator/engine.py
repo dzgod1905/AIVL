@@ -244,9 +244,11 @@ class Engine:
             step_input["file"] = run.initial_input.get("file")
             step_input["file_b64"] = run.initial_input.get("file_b64")
 
-        # prompt rendering (ai_agent only): replace {{stepKey.output}}. The user
-        # prompt comes from config.user_prompt (a declared param); legacy steps
-        # still carry it in promptTemplate, which takes precedence if present.
+        # prompt rendering for every unit dispatched through Celery (unitType
+        # "ai_agent" covers ai_agent AND the parser/vision units - only
+        # automation_tool steps skip it). {{stepKey.output}} refs resolve here;
+        # the user prompt comes from config.user_prompt (a declared param);
+        # legacy steps still carry it in promptTemplate, which wins if present.
         if spec.unitType == "ai_agent":
             template = spec.promptTemplate or str(conf.get("user_prompt") or "")
             if template:
@@ -281,12 +283,19 @@ class Engine:
         return val
 
     def _render_prompt(self, run: Run, template: str) -> str:
+        import json
         import re
 
         def repl(m: "re.Match[str]") -> str:
             expr = m.group(1).strip()
             val = self._resolve_ref(run, expr)
-            return str(val) if val is not None else ""
+            if val is None:
+                return ""
+            # dict/list refs render as JSON (not Python repr) so downstream
+            # steps - vision units, LLM prompts - can parse them reliably.
+            if isinstance(val, (dict, list)):
+                return json.dumps(val, ensure_ascii=False)
+            return str(val)
 
         return re.sub(r"\{\{\s*([^}]+?)\s*\}\}", repl, template)
 
@@ -324,7 +333,12 @@ class Engine:
             else:
                 self._agent_mark(agent, +1)
                 try:
-                    payload = {"input": step_input, "attempt": attempt, "config": spec.config}
+                    # runId/stepKey ride along so long-running units (ui_navigator)
+                    # can emit live step_progress onto this run's event bus in
+                    # eager mode; units using node.base.run_step ignore them.
+                    payload = {"input": step_input, "attempt": attempt,
+                               "config": spec.config,
+                               "runId": run.id, "stepKey": step_key}
                     ar: AsyncResult = celery_app.send_task(f"node.{agent}", args=[payload])
                     res = ar.get(timeout=max(1, spec.timeoutSec), propagate=True)
                     done = bool(res.get("done"))
@@ -374,8 +388,11 @@ class Engine:
             run.step_output[step_key] = output
             db.upsert_step(step_id, run.id, step_key, agent, DONE,
                            output_obj=output, attempts=attempt, done=True)
+            # SSE gets a slimmed copy: embedded base64 blobs (screenshot
+            # thumbnails) stay in the DB/output but must not bloat the stream -
+            # the browser refetches the full output over REST on finalize.
             self._emit(run, {"type": "step_status", "stepKey": step_key,
-                             "status": DONE, "output": output})
+                             "status": DONE, "output": _strip_b64(output)})
 
             # human-in-the-loop: pause the WHOLE run (no new dispatch) until resume
             if spec.humanInvolved:
@@ -391,6 +408,16 @@ class Engine:
 
     def _emit(self, run: Run, event: dict[str, Any]) -> None:
         bus.emit(run.id, event)
+
+
+def _strip_b64(value: Any) -> Any:
+    """Recursively drop dict keys ending in _b64 (inline image payloads)."""
+    if isinstance(value, dict):
+        return {k: _strip_b64(v) for k, v in value.items()
+                if not str(k).endswith("_b64")}
+    if isinstance(value, list):
+        return [_strip_b64(v) for v in value]
+    return value
 
 
 engine = Engine()

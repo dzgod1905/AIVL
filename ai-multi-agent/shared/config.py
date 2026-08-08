@@ -4,6 +4,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dotenv import load_dotenv
+
+# Load .env from root or current directory
+load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+load_dotenv()
 
 log = logging.getLogger("shared.config")
 
@@ -112,6 +117,25 @@ def _load_agent_keys() -> list[dict]:
 
 # Parsed once at import. Empty list => ai_agent stays dummy.
 AI_AGENT_KEYS: list[dict] = _load_agent_keys()
+
+# ---- vision agent (challenge #7) ------------------------------------------
+# Perception backend ladder. "auto" tries rtdetr -> heuristic -> oracle and
+# reports which one actually ran (see vision/detect/__init__.py).
+VISION_DETECTOR = os.getenv("VISION_DETECTOR", "auto").strip() or "auto"
+# Fine-tuned RT-DETR checkpoint (dir or HF id) from vision/tools/train_rtdetr.py.
+# Empty disables the rtdetr backend (the COCO-pretrained base knows no UI classes).
+RTDETR_MODEL = os.getenv("RTDETR_MODEL", "").strip()
+RTDETR_THRESHOLD = float(os.getenv("RTDETR_THRESHOLD", "0.35"))
+# OCR ladder for element labels: paddle -> tesseract -> oracle (see vision/ocr.py).
+VISION_OCR = os.getenv("VISION_OCR", "auto").strip() or "auto"
+# Planner engine: auto = LLM (AI_AGENT_KEYS) guarded by rules, else pure rules.
+PLANNER_MODE = os.getenv("PLANNER_MODE", "auto").strip() or "auto"
+# Where navigation runs store screenshots / execution logs / reports.
+ARTIFACTS_DIR = os.getenv("ARTIFACTS_DIR", "artifacts").strip() or "artifacts"
+# UI settle poll interval after an action (ms) - see DeviceClient.wait_settled.
+VISION_SETTLE_MS = int(os.getenv("VISION_SETTLE_MS", "300"))
+# Delay between executing consecutive steps (in seconds) for smooth transitions & video recording.
+VISION_STEP_DELAY_SEC = float(os.getenv("VISION_STEP_DELAY_SEC", "1.5"))
 
 # NB: the unit list and their queues are no longer declared here. They are derived
 # from each tool's SPEC in node/registry.py (UNIT_IDS, QUEUES); queue routing is

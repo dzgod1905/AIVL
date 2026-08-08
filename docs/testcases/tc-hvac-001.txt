@@ -1,0 +1,7 @@
+Test Case: TC_HVAC_001 - Bật điều hòa và đặt nhiệt độ ghế lái
+Precondition: Xe đang ở màn hình Home; AC đang tắt
+Steps:
+1. Mở màn hình Climate -> Màn hình Climate Control hiển thị
+2. Bấm nút AC -> AC bật
+3. Đặt nhiệt độ ghế lái 20 độ -> Nhiệt độ hiển thị 20.0
+Expected result: Hệ thống điều hòa hoạt động ở 20 độ, tín hiệu HVAC khớp giá trị đặt

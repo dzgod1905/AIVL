@@ -6,11 +6,21 @@ import type { CatalogUnit, ParamSpec, StepDef } from "@/lib/types";
 const CATEGORY_LABEL: Record<string, string> = {
   ai_agent: "AI Agent",
   parser: "Parser",
+  vision: "Vision UI Agent",
 };
 
 // Re-ask limit and per-step timeout are fixed in code, not user-configurable.
+// A unit may override them via SPEC["defaults"] (catalog `defaults`) - e.g.
+// ui_navigator declares 600s because one navigation run takes minutes.
 const STEP_MAX_ATTEMPTS = 5;
 const STEP_TIMEOUT_SEC = 30;
+
+function stepLimits(u?: CatalogUnit): { maxAttempts: number; timeoutSec: number } {
+  return {
+    maxAttempts: u?.defaults?.maxAttempts ?? STEP_MAX_ATTEMPTS,
+    timeoutSec: u?.defaults?.timeoutSec ?? STEP_TIMEOUT_SEC,
+  };
+}
 
 function categoryLabel(c: string): string {
   return CATEGORY_LABEL[c] ?? c;
@@ -80,10 +90,20 @@ export default function BuilderPage() {
         };
         const loaded: StepDef[] = (d.steps as Row[]).map((s) => {
           const category = catByUnit[s.unitId] ?? "ai_agent";
-          // Legacy ai_agent steps stored the user prompt in promptTemplate; the
-          // builder now edits it as the user_prompt param. Migrate on load.
+          // Steps may store the user prompt in promptTemplate (legacy ai_agent
+          // rows AND the seeded vision workflows, e.g. "{{parse.output}}" on
+          // ui_navigator). The builder edits it as the user_prompt param, so
+          // migrate for every unit that declares one - otherwise an edit
+          // round-trip would silently drop the wiring.
           let config = s.apiConfig ?? {};
-          if (category === "ai_agent" && s.promptTemplate && config.user_prompt === undefined) {
+          const declaresUserPrompt = (paramsByUnit[s.unitId] ?? []).some(
+            (p) => p.key === "user_prompt",
+          );
+          if (
+            (category === "ai_agent" || declaresUserPrompt) &&
+            s.promptTemplate &&
+            config.user_prompt === undefined
+          ) {
             config = { ...config, user_prompt: s.promptTemplate };
           }
           // legacy split session flags -> one `session` flag
@@ -110,8 +130,11 @@ export default function BuilderPage() {
             promptTemplate: category === "ai_agent" ? "" : undefined,
             dependsOn: s.dependsOn ?? [],
             humanInvolved: s.humanInvolved,
-            maxAttempts: STEP_MAX_ATTEMPTS,
-            timeoutSec: STEP_TIMEOUT_SEC,
+            // stored per-step limits win; unit/global defaults fill gaps
+            maxAttempts:
+              s.maxAttempts ?? stepLimits(catalog.find((u) => u.id === s.unitId)).maxAttempts,
+            timeoutSec:
+              s.timeoutSec ?? stepLimits(catalog.find((u) => u.id === s.unitId)).timeoutSec,
             config,
           };
         });
@@ -142,8 +165,7 @@ export default function BuilderPage() {
       promptTemplate: isAgent ? "" : undefined,
       dependsOn: [],
       humanInvolved: false,
-      maxAttempts: STEP_MAX_ATTEMPTS,
-      timeoutSec: STEP_TIMEOUT_SEC,
+      ...stepLimits(u),
       config,
     };
     setSteps((s) => [...s, newStep]);

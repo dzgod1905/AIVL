@@ -17,10 +17,14 @@ from celery import Celery
 
 from shared import config
 
+# When running in eager mode (no Redis), use in-memory transports from the
+# start so Celery never even attempts to connect to Redis.
+_eager = os.getenv("CELERY_EAGER") == "1"
+
 celery_app = Celery(
     "ai_multi_agent",
-    broker=config.REDIS_URL,
-    backend=config.REDIS_URL,
+    broker="memory://" if _eager else config.REDIS_URL,
+    backend="cache+memory://" if _eager else config.REDIS_URL,
     include=["node.registry"],
 )
 
@@ -56,6 +60,9 @@ celery_app.conf.update(
 if os.getenv("CELERY_EAGER") == "1":
     celery_app.conf.task_always_eager = True
     celery_app.conf.task_eager_propagates = True
+    # In eager mode there is no Redis, so switch the result backend to an
+    # in-memory cache to avoid "Retry limit exceeded … result store" errors.
+    celery_app.conf.result_backend = "cache+memory://"
 
     def _local_send_task(name, args=None, **kwargs):
         # task_always_eager does not cover send_task(), so route by name to the

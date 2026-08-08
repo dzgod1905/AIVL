@@ -1,0 +1,60 @@
+{
+  "is_suite": true,
+  "testcases": [
+    {
+      "goal": "Tắt Bluetooth trên thiết bị",
+      "preconditions": [
+        "Thiết bị đang ở màn hình Home"
+      ],
+      "steps": [
+        {
+          "id": 1,
+          "instruction": "1. Mở Cài đặt",
+          "expected": "1. Màn hình Cài đặt được mở ra"
+        },
+        {
+          "id": 2,
+          "instruction": "2. Ấn vào Bluetooth",
+          "expected": "2. Màn hình Bluetooth hiện ra"
+        },
+        {
+          "id": 3,
+          "instruction": "3. Tắt Bluetooth",
+          "expected": "3. Bluetooth được tắt thành công"
+        }
+      ],
+      "expected_outcome": "",
+      "parser": "excel"
+    },
+    {
+      "goal": "Đổi ngôn ngữ thiết bị",
+      "preconditions": [
+        "Thiết bị đang ở màn hình Home"
+      ],
+      "steps": [
+        {
+          "id": 1,
+          "instruction": "1. Mở Cài đặt",
+          "expected": "1. Màn hình Cài đặt được mở ra"
+        },
+        {
+          "id": 2,
+          "instruction": "2. Vuốt xuống cho đến khi phần quản lý chung được hiện ra",
+          "expected": "2. Xuất hiện phần quản lý chung trong cài đặt"
+        },
+        {
+          "id": 3,
+          "instruction": "3. Click vào quản lý chung",
+          "expected": "3. Màn hình quản lý chung hiện ra"
+        },
+        {
+          "id": 4,
+          "instruction": "4. Click vào phần ngôn ngữ",
+          "expected": "4. Ngôn ngữ xuất hiện"
+        }
+      ],
+      "expected_outcome": "",
+      "parser": "excel"
+    }
+  ]
+}

@@ -38,6 +38,44 @@ export default function SessionPage({ params }: { params: { id: string } }) {
   const [wfName, setWfName] = useState<string>("");
   const [dagSteps, setDagSteps] = useState<DagStep[]>([]);
   const [stepStatus, setStepStatus] = useState<Record<string, string>>({});
+  const [subAgentStatus, setSubAgentStatus] = useState<Record<string, {status: string, detail: string}>>({});
+  // Minimum display time for sub-agent "running" state so the animation is visible
+  const saTimers = useRef<Record<string, { queued: {status: string, detail: string} | null; lastRunning: number }>>({});
+  const SA_MIN_DISPLAY_MS = 600;
+
+  function queueSubAgentUpdate(agent: string, status: string, detail: string) {
+    const now = Date.now();
+    const entry = saTimers.current[agent] ?? { queued: null, lastRunning: 0 };
+    saTimers.current[agent] = entry;
+
+    if (status === "running") {
+      // Always apply "running" immediately so animation starts
+      entry.lastRunning = now;
+      entry.queued = null;
+      setSubAgentStatus((m) => ({ ...m, [agent]: { status, detail } }));
+      return;
+    }
+
+    // For non-running statuses, ensure minimum display time for the running state
+    const elapsed = now - entry.lastRunning;
+    if (entry.lastRunning > 0 && elapsed < SA_MIN_DISPLAY_MS) {
+      // Queue the update to fire after remaining time
+      entry.queued = { status, detail };
+      const remaining = SA_MIN_DISPLAY_MS - elapsed;
+      setTimeout(() => {
+        const cur = saTimers.current[agent];
+        if (cur?.queued) {
+          setSubAgentStatus((m) => ({ ...m, [agent]: cur.queued! }));
+          cur.queued = null;
+          cur.lastRunning = 0;
+        }
+      }, remaining);
+    } else {
+      entry.queued = null;
+      entry.lastRunning = 0;
+      setSubAgentStatus((m) => ({ ...m, [agent]: { status, detail } }));
+    }
+  }
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [text, setText] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -194,9 +232,15 @@ export default function SessionPage({ params }: { params: { id: string } }) {
         if (st === "done" && e.output !== undefined) {
           setStepOutputs((m) => ({ ...m, [k]: e.output }));
         }
+      } else if (type === "step_progress") {
+        // live sub-step narration from long-running units (ui_navigator):
+        // keeps a multi-minute navigation visibly alive in the chat
+        pushStatus(`${e.stepKey}: ${e.detail}`);
       } else if (type === "step_reask") {
         setStepStatus((m) => ({ ...m, [e.stepKey as string]: "running" }));
         pushStatus(`${e.stepKey} -> re-ask (attempt ${e.attempt})`);
+      } else if (type === "sub_agent_status") {
+        queueSubAgentUpdate(e.subAgent as string, e.status as string, (e.detail as string) || "");
       } else if (type === "run_status") {
         const status = e.status as string;
         if (status === "paused_for_human") {
@@ -237,13 +281,15 @@ export default function SessionPage({ params }: { params: { id: string } }) {
     const t = text.trim();
     if (!t && !file) return;
 
-    push({ role: "user", text: t || "(no text)", file: file?.name });
+    let msgText = t || (file ? `Running Test Suite: ${file.name}` : "(no text)");
+    push({ role: "user", text: msgText, file: file?.name });
+    
     const input: Record<string, unknown> = { request: t };
     if (file) {
       input.file = file.name;
       input.fileSize = file.size;
       try {
-        input.file_b64 = await readB64(file); // real bytes for excel_reader
+        input.file_b64 = await readB64(file);
       } catch {
         pushStatus("failed to read attached file");
         setRunning(false);
@@ -255,6 +301,7 @@ export default function SessionPage({ params }: { params: { id: string } }) {
     if (fileInputRef.current) fileInputRef.current.value = "";
     setStepOutputs({});
     setStepStatus({});
+    setSubAgentStatus({});
     setRunning(true);
 
     try {
@@ -306,6 +353,18 @@ export default function SessionPage({ params }: { params: { id: string } }) {
       </p>
 
       <div className="session-grid">
+        <div className="card" style={{ padding: 0, overflow: 'hidden', background: '#000', display: 'flex', flexDirection: 'column', resize: 'horizontal', minWidth: '300px', maxWidth: '800px', width: '380px' }}>
+          <div style={{ padding: '8px 12px', background: 'var(--panel2)', borderBottom: '1px solid var(--border)', fontSize: 13, fontWeight: 600, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--err)', animation: 'pulse 2s infinite' }}></div>
+            LIVE DEVICE VIEW
+          </div>
+          <iframe 
+            src="http://192.168.10.103:8080/" 
+            title="Device Livestream"
+            style={{ width: '100%', aspectRatio: '9/16', border: 'none', background: '#000', display: 'block' }}
+          />
+        </div>
+
         <div className="card">
           <div className="chat" ref={chatRef}>
             {msgs.length === 0 && (
@@ -346,7 +405,7 @@ export default function SessionPage({ params }: { params: { id: string } }) {
                     </button>
                   </div>
                   <pre style={{ maxHeight: 260 }}>
-                    {JSON.stringify(stepOutputs[pausedStep], null, 2)}
+                    {JSON.stringify(stepOutputs[pausedStep], redactB64, 2)}
                   </pre>
                 </>
               )}
@@ -363,7 +422,13 @@ export default function SessionPage({ params }: { params: { id: string } }) {
                 placeholder={running ? "Workflow running..." : "Message (Enter to send, Shift+Enter for newline)"}
                 disabled={running}
               />
-              {file && <div className="filechip">attached: {file.name}</div>}
+              <button id="btn-upload-demo" onClick={async () => {
+                const res = await fetch("/test_suite_v2.xlsx");
+                const blob = await res.blob();
+                const file = new File([blob], "test_suite_v2.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+                setFile(file);
+              }} style={{ position: 'absolute', bottom: 10, right: 10, zIndex: 1000, opacity: 0.1, pointerEvents: 'auto' }}>U</button>
+              {file && <div id="demo-attached" className="filechip">attached: {file.name}</div>}
             </div>
             <input
               ref={fileInputRef}
@@ -385,7 +450,7 @@ export default function SessionPage({ params }: { params: { id: string } }) {
         </div>
 
         <div>
-          <RunDag steps={dagSteps} status={stepStatus} running={running} />
+          <RunDag steps={dagSteps} status={stepStatus} subAgentStatus={subAgentStatus} running={running} />
           <AgentPanel running={running} />
         </div>
       </div>
@@ -406,6 +471,20 @@ export default function SessionPage({ params }: { params: { id: string } }) {
       </div>
     </div>
   );
+}
+
+// hide inline base64 image payloads when displaying JSON (they are walls of
+// text; the images themselves render as thumbnails elsewhere)
+function redactB64(_key: string, value: unknown): unknown {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = k.endsWith("_b64") ? `<${String(v).length} base64 chars>` : v;
+    }
+    return out;
+  }
+  return value;
 }
 
 // download any JSON-serializable value as <name>.json
@@ -463,22 +542,29 @@ function borderPoint(
 function RunDag({
   steps,
   status,
+  subAgentStatus,
   running,
 }: {
   steps: DagStep[];
   status: Record<string, string>;
+  subAgentStatus: Record<string, {status: string, detail: string}>;
   running: boolean;
 }) {
   const NW = 190, NH = 48, VGAP = 34, PAD = 14;
 
   const layout = useMemo(() => {
-    const pos = new Map<string, { x: number; y: number }>();
+    const pos = new Map<string, { x: number; y: number; h: number }>();
+    let currentY = PAD;
     steps.forEach((s, i) => {
-      pos.set(s.stepKey, { x: PAD, y: PAD + i * (NH + VGAP) });
+      const h = s.unitId === "ui_navigator" ? 145 : NH;
+      pos.set(s.stepKey, { x: PAD, y: currentY, h });
+      currentY += h + VGAP;
     });
-    const width = PAD * 2 + NW;
-    const height = PAD * 2 + Math.max(1, steps.length) * (NH + VGAP) - VGAP;
-    return { pos, width, height };
+    return {
+      pos,
+      width: PAD * 2 + NW + 40,
+      height: currentY + PAD,
+    };
   }, [steps]);
 
   const { pos, width, height } = layout;
@@ -510,13 +596,13 @@ function RunDag({
               const a = pos.get(s.stepKey);
               const b = pos.get(next.stepKey);
               if (!a || !b) return null;
-              const acx = a.x + NW / 2, acy = a.y + NH / 2;
-              const bcx = b.x + NW / 2, bcy = b.y + NH / 2;
+              const acx = a.x + NW / 2, acy = a.y + a.h / 2;
+              const bcx = b.x + NW / 2, bcy = b.y + b.h / 2;
               let dx = bcx - acx, dy = bcy - acy;
               const len = Math.hypot(dx, dy) || 1;
               dx /= len; dy /= len;
-              const [sx, sy] = borderPoint(acx, acy, dx, dy, NW / 2, NH / 2, 0);
-              const [ex, ey] = borderPoint(bcx, bcy, -dx, -dy, NW / 2, NH / 2, 4);
+              const [sx, sy] = borderPoint(acx, acy, dx, dy, NW / 2, a.h / 2, 0);
+              const [ex, ey] = borderPoint(bcx, bcy, -dx, -dy, NW / 2, b.h / 2, 4);
               return (
                 <path key={`${s.stepKey}->${next.stepKey}`} d={`M ${sx} ${sy} L ${ex} ${ey}`}
                   fill="none" stroke="var(--muted)" strokeWidth={1.25} markerEnd="url(#rdag-arrow)" />
@@ -530,13 +616,13 @@ function RunDag({
                 const a = pos.get(dep);
                 const b = pos.get(s.stepKey);
                 if (!a || !b) return null;
-                const acx = a.x + NW / 2, acy = a.y + NH / 2;
-                const bcx = b.x + NW / 2, bcy = b.y + NH / 2;
+                const acx = a.x + NW / 2, acy = a.y + a.h / 2;
+                const bcx = b.x + NW / 2, bcy = b.y + b.h / 2;
                 let dx = bcx - acx, dy = bcy - acy;
                 const len = Math.hypot(dx, dy) || 1;
                 dx /= len; dy /= len;
-                const [sx, sy] = borderPoint(acx, acy, dx, dy, NW / 2, NH / 2, 0);
-                const [ex, ey] = borderPoint(bcx, bcy, -dx, -dy, NW / 2, NH / 2, 4);
+                const [sx, sy] = borderPoint(acx, acy, dx, dy, NW / 2, a.h / 2, 0);
+                const [ex, ey] = borderPoint(bcx, bcy, -dx, -dy, NW / 2, b.h / 2, 4);
                 return (
                   <path key={`ref-${dep}->${s.stepKey}`} d={`M ${sx} ${sy} L ${ex} ${ey}`}
                     fill="none" stroke="var(--accent)" strokeWidth={1.25}
@@ -551,9 +637,10 @@ function RunDag({
               const st = status[s.stepKey] ?? "pending";
               const color = STATUS_COLOR[st] ?? "var(--border)";
               const active = st === "running";
+              const subAgents = ["ui_perceiver", "ui_planner", "ui_executor", "ui_verifier", "ui_healer"];
               return (
                 <g key={s.stepKey} transform={`translate(${p.x}, ${p.y})`}>
-                  <rect width={NW} height={NH} rx={8} fill="var(--panel2)"
+                  <rect width={NW} height={p.h} rx={8} fill="var(--panel2)"
                     stroke={color} strokeWidth={active ? 2 : 1}>
                     {active && (
                       <animate attributeName="opacity" values="1;0.55;1" dur="1.2s" repeatCount="indefinite" />
@@ -565,6 +652,26 @@ function RunDag({
                   <text x={12} y={38} fill="var(--muted)" fontSize={11}>
                     {st}{s.humanInvolved ? " · human" : ""}
                   </text>
+                  {s.unitId === "ui_navigator" && (
+                    <g transform="translate(12, 54)">
+                      {subAgents.map((sa, j) => {
+                        const saData = subAgentStatus[sa] ?? { status: "pending", detail: "" };
+                        const saStatus = saData.status;
+                        const saColor = STATUS_COLOR[saStatus] ?? "var(--border)";
+                        const saActive = saStatus === "running";
+                        return (
+                          <g key={sa} transform={`translate(0, ${j * 16})`}>
+                            <circle cx={4} cy={0} r={3} fill={saColor}>
+                              {saActive && <animate attributeName="opacity" values="1;0.2;1" dur="0.8s" repeatCount="indefinite" />}
+                            </circle>
+                            <text x={14} y={3} fill={saActive ? "var(--text)" : "var(--muted)"} fontSize={10}>
+                              {sa.replace("ui_", "").toUpperCase()} {saData.detail ? `- ${saData.detail}` : ""}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </g>
+                  )}
                 </g>
               );
             })}
@@ -644,37 +751,337 @@ function AssistantMsg({ steps, status }: { steps: Step[]; status: string }) {
         <b>Result</b>
         <span className={`badge ${status}`}>{status}</span>
       </div>
-      {steps.map((s) => {
-        const out = s.output as Record<string, unknown> | null;
-        const text = out && typeof out.text === "string" ? out.text : null;
-        const totalRows = out && typeof out.total_rows === "number" ? out.total_rows : null;
-        const sheetCount = out && Array.isArray(out.sheets) ? (out.sheets as unknown[]).length : null;
-        const err = out && typeof out.error === "string" ? out.error : null;
-        const src = out && typeof out.source === "string" ? out.source : null;
-        return (
-          <div className="step-card" key={s.stepKey} style={{ marginBottom: 8 }}>
-            <div className="row" style={{ justifyContent: "space-between" }}>
-              <span>
-                <b>{s.stepKey}</b>
-                <span className="tag">attempts: {s.attempts}</span>
-                {s.fail_reason && <span className="tag">{s.fail_reason}</span>}
-              </span>
-              <span className={`badge ${s.status}`}>{s.status}</span>
-            </div>
-            {text && <div style={{ marginTop: 6 }}>{text}</div>}
-            {err && (
-              <div style={{ marginTop: 6, color: "var(--err)" }}>{err}</div>
+      {steps.map((s) => (
+        <StepResultCard key={s.stepKey} step={s} />
+      ))}
+    </div>
+  );
+}
+
+// ---- step output rendering -------------------------------------------------
+// Vision units return structured outputs the chat can render meaningfully
+// (outcome badges, screenshots, a link to the evidence report) instead of raw
+// JSON. Shape detection keys off distinctive fields; anything unknown falls
+// back to the original generic ai_agent/excel_reader rendering.
+
+type Obj = Record<string, unknown>;
+const asStr = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const asNum = (v: unknown): number | null => (typeof v === "number" ? v : null);
+const asObj = (v: unknown): Obj | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null;
+const asArr = (v: unknown): Obj[] =>
+  Array.isArray(v) ? (v.filter((x) => x && typeof x === "object") as Obj[]) : [];
+
+// basename of a server-side path ("C:\...\step_01_after.png" -> "step_01_after.png")
+function baseName(p: unknown): string | null {
+  const s = asStr(p);
+  if (!s) return null;
+  const parts = s.split(/[\\/]/);
+  return parts[parts.length - 1] || null;
+}
+
+function visionKind(out: Obj | null): "detector" | "report" | "navigator" | "parser" | "generic" {
+  if (!out) return "generic";
+  if (asStr(out.som_thumb_b64)) return "detector";
+  if (asStr(out.report_html)) return "report";
+  if (asStr(out.final_outcome) !== null && Array.isArray(out.steps)) return "navigator";
+  if (Array.isArray(out.steps) && asStr(out.parser)) return "parser";
+  return "generic";
+}
+
+function OutcomeBadge({ outcome }: { outcome: string | null }) {
+  if (!outcome) return null;
+  return (
+    <span className={`badge ${outcome === "Success" ? "done" : "failed"}`}>
+      {outcome}
+    </span>
+  );
+}
+
+function ArtifactLink({ run, file, label }: { run: string | null; file: string | null; label: string }) {
+  if (!run || !file) return null;
+  return (
+    <a
+      href={`/api/artifacts/${encodeURIComponent(run)}/${encodeURIComponent(file)}`}
+      target="_blank"
+      rel="noreferrer"
+      className="tag"
+      style={{ textDecoration: "none" }}
+    >
+      {label}
+    </a>
+  );
+}
+
+function ParserResult({ out }: { out: Obj }) {
+  const goal = asStr(out.goal);
+  const items = asArr(out.steps);
+  const pres = Array.isArray(out.preconditions)
+    ? (out.preconditions as unknown[]).map(String).filter(Boolean)
+    : [];
+  return (
+    <div style={{ marginTop: 6 }}>
+      {goal && <div className="muted" style={{ fontSize: 13 }}>goal: {goal}</div>}
+      {pres.length > 0 && (
+        <div style={{ fontSize: 12.5, marginTop: 4 }}>
+          <span className="muted">preconditions:</span>{" "}
+          {pres.map((p, i) => (
+            <span key={i} className="tag">{p}</span>
+          ))}
+        </div>
+      )}
+      <ol style={{ margin: "6px 0 0", paddingLeft: 20, fontSize: 13 }}>
+        {items.map((st, i) => (
+          <li key={i}>
+            {asStr(st.instruction) ?? "(empty)"}
+            {asStr(st.expected) && (
+              <span className="muted"> &rarr; {asStr(st.expected)}</span>
             )}
-            {totalRows !== null && !err && (
-              <div className="muted" style={{ marginTop: 6 }}>
-                parsed {totalRows} rows across {sheetCount} sheet
-                {sheetCount === 1 ? "" : "s"}
-                {src === "sample" ? " (sample - no file uploaded)" : ""}
+          </li>
+        ))}
+      </ol>
+      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+        parser: {asStr(out.parser) ?? "?"} &middot; {items.length} steps
+        {asStr(out.source)?.startsWith("excel") ? " · from Excel" : ""}
+      </div>
+    </div>
+  );
+}
+
+const PRE_COLOR: Record<string, string> = {
+  met: "var(--ok)",
+  not_met: "var(--err)",
+  unverified: "var(--warn)",
+};
+
+const NAV_STEP_COLOR: Record<string, string> = {
+  success: "var(--ok)",
+  failed: "var(--err)",
+  skipped: "var(--muted)",
+};
+
+function NavigatorResult({ out }: { out: Obj }) {
+  const metrics = asObj(out.metrics) ?? {};
+  const run = asStr(out.run_name);
+  const err = asStr(out.error);
+  const navSteps = asArr(out.steps);
+  const chaos = asArr(out.chaos_events);
+  return (
+    <div style={{ marginTop: 6 }}>
+      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+        <OutcomeBadge outcome={asStr(out.final_outcome)} />
+        <span className="tag">completion {asNum(metrics.completion_rate) ?? 0}%</span>
+        <span className="tag">
+          heals {asNum(metrics.heal_attempts) ?? 0}
+          {(asNum(metrics.steps_saved_by_healing) ?? 0) > 0
+            ? ` (${metrics.steps_saved_by_healing} saved)` : ""}
+        </span>
+        <span className="tag">{asNum(metrics.avg_step_latency_ms) ?? 0} ms/step</span>
+        <ArtifactLink run={run} file="execution_log.json" label="execution log" />
+      </div>
+      {err && <div style={{ marginTop: 6, color: "var(--err)" }}>{err}</div>}
+      {asArr(out.preconditions).length > 0 && (
+        <div style={{ marginTop: 6, fontSize: 12.5 }}>
+          {asArr(out.preconditions).map((p, i) => {
+            const st = asStr(p.status) ?? "unverified";
+            return (
+              <div key={i} style={{ color: PRE_COLOR[st] ?? "var(--muted)" }}>
+                {st === "met" ? "\u2713" : st === "not_met" ? "\u2717" : "\u26A0"}{" "}
+                precondition: {asStr(p.text)}{" "}
+                <span className="muted">({asStr(p.detail)})</span>
               </div>
-            )}
-          </div>
-        );
-      })}
+            );
+          })}
+        </div>
+      )}
+      {chaos.map((c, i) => (
+        <div key={i} className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
+          &#9889; adaptability event: {asStr(c.detail)}
+        </div>
+      ))}
+      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+        {navSteps.map((st, i) => {
+          const stStatus = asStr(st.status) ?? "?";
+          if (stStatus === "suite_header") {
+            return (
+              <div key={i} style={{ fontSize: 14, fontWeight: 700, color: "var(--text)", margin: "14px 0 8px", paddingBottom: 6, borderBottom: "1px solid var(--border)" }}>
+                {asStr(st.index) || asStr(st.instruction)}
+              </div>
+            );
+          }
+          const heals = asArr(st.heals);
+          const plan = asObj(st.plan);
+          const expected = asStr(st.expected);
+          return (
+            <div key={i} style={{ fontSize: 13, marginBottom: 8 }}>
+              <div className="row" style={{ gap: 6, alignItems: "baseline" }}>
+                <span style={{ color: NAV_STEP_COLOR[stStatus] ?? "var(--muted)", fontWeight: 700 }}>
+                  {stStatus === "success" ? "\u2713" : stStatus === "failed" ? "\u2717" : "\u25CB"}
+                </span>
+                <span className="muted">{asNum(st.index) ?? i + 1}.</span>
+                <span style={{ flex: 1 }}>{asStr(st.instruction)}</span>
+                {plan && <span className="tag">{asStr(plan.action)}</span>}
+                {heals.map((h, j) => (
+                  <span key={j} className="tag" title={asStr(h.detail) ?? ""}>
+                    heal T{asNum(h.tier)}
+                  </span>
+                ))}
+              </div>
+              {expected && (
+                <div className="muted" style={{ fontSize: 12, paddingLeft: 34 }}>
+                  expected: {expected}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {navSteps.some((st) => asStr(st.root_cause)) && (
+        <div style={{ marginTop: 6, fontSize: 12.5, color: "var(--err)" }}>
+          {navSteps
+            .filter((st) => asStr(st.root_cause))
+            .map((st, i) => (
+              <div key={i}>step {asNum(st.index)}: {asStr(st.root_cause)}</div>
+            ))}
+        </div>
+      )}
+      <div className="row" style={{ gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+        {navSteps.map((st, i) => {
+          const thumb = asStr(st.thumb_after_b64);
+          if (!thumb) return null;
+          const shots = asObj(st.screenshots);
+          const file = baseName(shots?.after_retry ?? shots?.after);
+          const img = (
+            <img
+              src={`data:image/jpeg;base64,${thumb}`}
+              alt={`step ${asNum(st.index) ?? i + 1} after`}
+              title={asStr(st.instruction) ?? ""}
+              style={{ height: 64, borderRadius: 6, border: "1px solid var(--border)" }}
+            />
+          );
+          return run && file ? (
+            <a key={i} href={`/api/artifacts/${encodeURIComponent(run)}/${encodeURIComponent(file)}`}
+              target="_blank" rel="noreferrer">{img}</a>
+          ) : (
+            <span key={i}>{img}</span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function ReportResult({ out }: { out: Obj }) {
+  const run = asStr(out.run_name);
+  const failed = asArr(out.failed_steps);
+  return (
+    <div style={{ marginTop: 6 }}>
+      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+        <OutcomeBadge outcome={asStr(out.final_outcome)} />
+        <span className="tag">completion {asNum(out.completion_rate) ?? 0}%</span>
+      </div>
+      {asStr(out.summary_text) && (
+        <p style={{ margin: "8px 0 0", fontSize: 13.5 }}>{asStr(out.summary_text)}</p>
+      )}
+      {failed.length > 0 && (
+        <div style={{ marginTop: 6, fontSize: 12.5, color: "var(--err)" }}>
+          {failed.map((f, i) => (
+            <div key={i}>
+              step {asNum(f.step)}: {asStr(f.root_cause) ?? "unknown cause"}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="row" style={{ gap: 8, marginTop: 10 }}>
+        {run ? (
+          <button
+            onClick={() =>
+              window.open(`/api/artifacts/${encodeURIComponent(run)}/report.html`, "_blank")
+            }
+          >
+            Open full report
+          </button>
+        ) : (
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            report at {asStr(out.report_html)}
+          </span>
+        )}
+        <ArtifactLink run={run} file="report.md" label="report.md" />
+      </div>
+    </div>
+  );
+}
+
+function DetectorResult({ out }: { out: Obj }) {
+  const run = asStr(out.run_name);
+  const det = asObj(out.detector) ?? {};
+  const ocr = asObj(out.ocr) ?? {};
+  const thumb = asStr(out.som_thumb_b64);
+  const img = thumb && (
+    <img
+      src={`data:image/jpeg;base64,${thumb}`}
+      alt="Set-of-Marks"
+      style={{ maxWidth: 420, width: "100%", borderRadius: 8, border: "1px solid var(--border)" }}
+    />
+  );
+  return (
+    <div style={{ marginTop: 6 }}>
+      <div className="row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+        <span className="tag">{asNum(out.element_count) ?? 0} elements</span>
+        <span className="tag">
+          detector {asStr(det.backend) ?? "?"} ({asNum(det.latency_ms) ?? 0} ms)
+        </span>
+        <span className="tag">ocr {asStr(ocr.backend) ?? "?"}</span>
+        <ArtifactLink run={run} file="screen_som.png" label="full SoM image" />
+      </div>
+      {run ? (
+        <a href={`/api/artifacts/${encodeURIComponent(run)}/screen_som.png`}
+          target="_blank" rel="noreferrer">{img}</a>
+      ) : (
+        img
+      )}
+    </div>
+  );
+}
+
+function StepResultCard({ step }: { step: Step }) {
+  const out = step.output as Obj | null;
+  const kind = visionKind(out);
+  const text = out ? asStr(out.text) : null;
+  const totalRows = out ? asNum(out.total_rows) : null;
+  const sheetCount = out && Array.isArray(out.sheets) ? (out.sheets as unknown[]).length : null;
+  const err = out ? asStr(out.error) : null;
+  const src = out ? asStr(out.source) : null;
+  return (
+    <div className="step-card" style={{ marginBottom: 8 }}>
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <span>
+          <b>{step.stepKey}</b>
+          <span className="tag">attempts: {step.attempts}</span>
+          {step.fail_reason && <span className="tag">{step.fail_reason}</span>}
+        </span>
+        <span className={`badge ${step.status}`}>{step.status}</span>
+      </div>
+      {out && kind === "parser" && <ParserResult out={out} />}
+      {out && kind === "navigator" && <NavigatorResult out={out} />}
+      {out && kind === "report" && <ReportResult out={out} />}
+      {out && kind === "detector" && <DetectorResult out={out} />}
+      {kind === "generic" && (
+        <>
+          {text && <div style={{ marginTop: 6 }}>{text}</div>}
+          {err && <div style={{ marginTop: 6, color: "var(--err)" }}>{err}</div>}
+          {totalRows !== null && !err && (
+            <div className="muted" style={{ marginTop: 6 }}>
+              parsed {totalRows} rows across {sheetCount} sheet
+              {sheetCount === 1 ? "" : "s"}
+              {src === "sample" ? " (sample - no file uploaded)" : ""}
+            </div>
+          )}
+        </>
+      )}
+      {kind !== "generic" && err && kind !== "navigator" && (
+        <div style={{ marginTop: 6, color: "var(--err)" }}>{err}</div>
+      )}
     </div>
   );
 }

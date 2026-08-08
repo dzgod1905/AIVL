@@ -7,6 +7,7 @@ Endpoints:
   GET  /runs/{id}/events     SSE stream of status updates
   GET  /catalog              list the AI/parser units (contract mục 4)
   GET  /agents               busy/idle per agent (observability)
+  GET  /artifacts/{path}     read-only evidence files (vision run reports/screenshots)
   GET  /health
 """
 from __future__ import annotations
@@ -15,10 +16,11 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from shared import config, db
 from shared.schemas import CreateRunRequest, RunView
@@ -82,6 +84,9 @@ def _catalog() -> list[dict[str, Any]]:
             "inputSchema": {"type": "object", "additionalProperties": True},
             "outputSchema": u["outputSchema"],
             "params": u.get("params", []),
+            # per-unit step defaults (e.g. ui_navigator needs a long timeout);
+            # the builder seeds new steps with these instead of its globals.
+            "defaults": u.get("defaults", {}),
             "configurable": True,
         })
     return out
@@ -100,6 +105,29 @@ def catalog():
 @app.get("/agents")
 def agents():
     return engine.agents_status()
+
+
+# ---- evidence files (vision runs) -----------------------------------------
+# Read-only view of ARTIFACTS_DIR so the web UI can open report.html and
+# screenshots. Same bearer-token gate as every other route (an explicit route,
+# NOT app.mount(StaticFiles) - mounted sub-apps would bypass the auth
+# dependency). The web proxies these through /api/artifacts with its token.
+
+@app.get("/artifacts/{rel_path:path}")
+def artifact_file(rel_path: str):
+    base = os.path.abspath(config.ARTIFACTS_DIR)
+    full = os.path.abspath(os.path.join(base, rel_path))
+    # containment check defeats ../ traversal regardless of encoding tricks
+    # (commonpath raises ValueError for cross-drive paths on Windows -> deny)
+    try:
+        contained = os.path.commonpath([base, full]) == base
+    except ValueError:
+        contained = False
+    if not contained:
+        raise HTTPException(status_code=403, detail="path outside artifacts dir")
+    if not os.path.isfile(full):
+        raise HTTPException(status_code=404, detail="no such artifact")
+    return FileResponse(full)
 
 
 # ---- workflow runs --------------------------------------------------------

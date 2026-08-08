@@ -2,16 +2,24 @@
  * Seed demo workflows.
  * Run: DATABASE_URL=... npm run db:seed  (after db:push)
  *
- * Uses only the units the orchestrator catalog actually serves (derived from
- * each tool's SPEC in ai-multi-agent/node/registry.py): `excel_reader` (parser)
- * and `ai_agent` (prompt runner). Any other unitId is rejected by POST /runs.
+ * Every seeded unitId must exist in the orchestrator catalog (derived from
+ * each tool's SPEC in ai-multi-agent/node/registry.py) - unknown ids are
+ * rejected by POST /runs. Current units: ai_agent, excel_reader, tc_parser,
+ * ui_detector, ui_navigator, report_generator. Per-step timeoutSec values are
+ * deliberate (a navigation run takes minutes -> 600s).
  */
 import "dotenv/config";
 import { db, schema } from "./index";
 
 type Step = {
   stepKey: string;
-  unitId: "ai_agent" | "excel_reader";
+  unitId:
+    | "ai_agent"
+    | "excel_reader"
+    | "tc_parser"
+    | "ui_detector"
+    | "ui_navigator"
+    | "report_generator";
   humanInvolved?: boolean;
   dependsOn?: string[];
   promptTemplate?: string;
@@ -94,6 +102,75 @@ async function main() {
       config: { stuck: true },
       maxAttempts: 3,
       timeoutSec: 5,
+    },
+  ]);
+
+  // E. Vision UI Navigation (challenge #7): parse -> navigate -> report.
+  //    Type the test case in the chat, e.g.:
+  //    "Mo Climate, bat AC, dat nhiet do ghe lai 22 do, sau do bat Bluetooth"
+  await seedWorkflow("Vision UI Navigation (AAOS)", [
+    {
+      stepKey: "parse",
+      unitId: "tc_parser",
+      config: { take_input_from: "session", parser_mode: "auto" },
+      timeoutSec: 90,
+      maxAttempts: 1,
+    },
+    {
+      stepKey: "navigate",
+      unitId: "ui_navigator",
+      dependsOn: ["parse"],
+      promptTemplate: "{{parse.output}}",
+      config: { reset_device: true, verify: "full", self_healing: true },
+      timeoutSec: 600,
+      maxAttempts: 1,
+    },
+    {
+      stepKey: "report",
+      unitId: "report_generator",
+      dependsOn: ["navigate"],
+      promptTemplate: "{{navigate.output}}",
+      timeoutSec: 120,
+      maxAttempts: 1,
+    },
+  ]);
+
+  // F. Self-healing demo: same pipeline, but the theme flips mid-run (chaos).
+  await seedWorkflow("Vision Self-Healing Demo (theme flip)", [
+    {
+      stepKey: "parse",
+      unitId: "tc_parser",
+      config: { take_input_from: "session", parser_mode: "auto" },
+      timeoutSec: 90,
+      maxAttempts: 1,
+    },
+    {
+      stepKey: "navigate",
+      unitId: "ui_navigator",
+      dependsOn: ["parse"],
+      promptTemplate: "{{parse.output}}",
+      config: { reset_device: true, chaos: "theme", self_healing: true },
+      timeoutSec: 600,
+      maxAttempts: 1,
+    },
+    {
+      stepKey: "report",
+      unitId: "report_generator",
+      dependsOn: ["navigate"],
+      promptTemplate: "{{navigate.output}}",
+      timeoutSec: 120,
+      maxAttempts: 1,
+    },
+  ]);
+
+  // G. Perception only: what does the agent's eye see right now?
+  await seedWorkflow("Vision Detector (perception demo)", [
+    {
+      stepKey: "detect",
+      unitId: "ui_detector",
+      config: { detector: "auto", ocr: "auto" },
+      timeoutSec: 120,
+      maxAttempts: 1,
     },
   ]);
 

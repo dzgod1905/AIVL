@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TEX — Vision-Based UI Navigation Agent</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#141b30; --panel2:#1b2440; --line:#2a3557;
+    --text:#eef2fb; --muted:#9aa7c7; --blue:#3b82f6; --cyan:#22d3ee;
+    --green:#34d399; --orange:#fb923c; --red:#f87171; --gold:#fbbf24;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{background:#05070f;color:var(--text);
+       font-family:'Segoe UI',system-ui,-apple-system,sans-serif;overflow:hidden}
+  .deck{height:100vh;position:relative}
+  .slide{position:absolute;inset:0;display:none;flex-direction:column;
+         padding:56px 84px 72px;
+         background:radial-gradient(1100px 600px at 85% -10%,#16234a 0%,var(--bg) 55%);}
+  .slide.active{display:flex}
+  .kicker{color:var(--cyan);font-size:15px;letter-spacing:.22em;
+          text-transform:uppercase;margin-bottom:10px;font-weight:600}
+  h1{font-size:54px;line-height:1.12;font-weight:800}
+  h2{font-size:38px;font-weight:800;margin-bottom:26px}
+  h2 em{color:var(--cyan);font-style:normal}
+  .sub{color:var(--muted);font-size:20px;margin-top:14px;max-width:900px;line-height:1.5}
+  .grow{flex:1;display:flex;flex-direction:column;justify-content:center}
+  .cols{display:flex;gap:22px}
+  .col{flex:1}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:16px;
+        padding:20px 22px}
+  .card h3{font-size:19px;margin-bottom:8px;color:var(--text)}
+  .card p{color:var(--muted);font-size:15.5px;line-height:1.5}
+  .card .big{font-size:40px;font-weight:800;line-height:1.1}
+  .accent-b{border-top:3px solid var(--blue)} .accent-g{border-top:3px solid var(--green)}
+  .accent-o{border-top:3px solid var(--orange)} .accent-c{border-top:3px solid var(--cyan)}
+  .accent-r{border-top:3px solid var(--red)}
+  table{border-collapse:collapse;width:100%;font-size:17px}
+  th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:600;font-size:14px;text-transform:uppercase;
+     letter-spacing:.06em}
+  .good{color:var(--green);font-weight:700} .bad{color:var(--red);font-weight:700}
+  .warn{color:var(--orange);font-weight:700}
+  .pill{display:inline-block;background:var(--panel2);border:1px solid var(--line);
+        border-radius:999px;padding:5px 14px;font-size:14.5px;color:var(--text);
+        margin:3px 4px 3px 0}
+  .pill b{color:var(--cyan)}
+  .flow{display:flex;align-items:stretch;gap:0;margin:18px 0}
+  .fstep{flex:1;background:var(--panel);border:1px solid var(--line);
+         padding:14px 10px;text-align:center;position:relative}
+  .fstep:first-child{border-radius:12px 0 0 12px}
+  .fstep:last-child{border-radius:0 12px 12px 0}
+  .fstep b{display:block;font-size:16.5px;margin-bottom:4px}
+  .fstep span{color:var(--muted);font-size:13px;line-height:1.35;display:block}
+  .fstep+.fstep{border-left:none}
+  .fstep::after{content:"\2192";position:absolute;right:-9px;top:42%;color:var(--cyan);
+                font-size:18px;z-index:2}
+  .fstep:last-child::after{content:""}
+  ul.checks{list-style:none;font-size:18.5px;line-height:1.9}
+  ul.checks li::before{content:"\2713";color:var(--green);font-weight:800;
+                       margin-right:12px}
+  ul.crosses li::before{content:"\2717";color:var(--red)}
+  .footer{position:absolute;bottom:22px;left:84px;right:84px;display:flex;
+          justify-content:space-between;color:#5a678c;font-size:13px}
+  .imgframe{border:1px solid var(--line);border-radius:12px;overflow:hidden;
+            background:#000}
+  .imgframe img{width:100%;display:block}
+  .cap{color:var(--muted);font-size:13.5px;margin-top:6px;text-align:center}
+  .agents{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .agent{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+         padding:14px 16px}
+  .agent b{font-size:17px} .agent span{display:block;color:var(--muted);
+         font-size:13.5px;margin-top:4px;line-height:1.4}
+  .tierrow{display:flex;gap:12px;align-items:center;margin-bottom:12px}
+  .tier{min-width:64px;text-align:center;font-weight:800;font-size:20px;
+        background:var(--panel2);border:1px solid var(--line);border-radius:10px;
+        padding:10px 0;color:var(--orange)}
+  .tierrow p{color:var(--muted);font-size:16.5px} .tierrow p b{color:var(--text)}
+  .num{font-size:56px;font-weight:800;line-height:1}
+  .numlab{color:var(--muted);font-size:15px;margin-top:6px}
+  .hint{position:fixed;top:18px;left:26px;color:#44506f;font-size:12.5px;z-index:9}
+  .counter{position:fixed;top:18px;right:26px;color:#44506f;font-size:12.5px;z-index:9}
+  .quote{border-left:4px solid var(--cyan);padding:14px 20px;background:var(--panel);
+         border-radius:0 12px 12px 0;font-size:20px;line-height:1.55}
+  .small{font-size:13.5px;color:var(--muted)}
+  code{background:var(--panel2);border-radius:6px;padding:2px 8px;font-size:15px}
+  @media print{
+    /* dark-on-white: Chrome strips backgrounds by default when printing, so
+       the palette flips to ink-friendly colors instead of relying on them */
+    :root{--bg:#fff;--panel:#f4f6fb;--panel2:#e9edf6;--line:#c6cede;
+          --text:#111;--muted:#444;--cyan:#0e7490;--blue:#1d4ed8;
+          --green:#047857;--orange:#c2410c;--red:#b91c1c}
+    @page{size:297mm 167mm;margin:0}
+    body{overflow:visible;background:#fff;color:var(--text)}
+    .slide{position:relative;display:flex !important;page-break-after:always;
+           height:100vh;background:#fff}
+    .imgframe{background:#fff}
+    .footer{color:#555}
+    .hint,.counter{display:none}
+  }
+</style>
+</head>
+<body>
+<div class="deck" id="deck">
+
+<!-- 1. TITLE -->
+<section class="slide active">
+  <div class="grow">
+    <div class="kicker">FPT AI Automotive Hackathon 2026 &middot; Challenge #7</div>
+    <h1>TEX — Vision-Based<br>UI Navigation Agent</h1>
+    <p class="sub">AI Agent nhìn màn hình HMI như con người: mô tả test case bằng
+    tiếng Việt, agent tự <b>nhìn — hiểu — bấm — xác minh</b> xuống tận tín hiệu xe,
+    và tự phục hồi khi giao diện thay đổi.</p>
+    <div style="margin-top:34px">
+      <span class="pill">Detection-first + LLM reasoning</span>
+      <span class="pill">RT-DETR track</span>
+      <span class="pill">Verify chéo VHAL</span>
+      <span class="pill">Self-healing 4 tầng</span>
+    </div>
+  </div>
+  <div class="footer"><span>TEX Team</span><span>Demo Day 2026</span></div>
+</section>
+
+<!-- 2. PAIN -->
+<section class="slide">
+  <div class="kicker">Vấn đề</div>
+  <h2>Kiểm thử HMI hôm nay: script tọa độ, và nó <em>vỡ</em></h2>
+  <div class="grow"><div class="cols">
+    <div class="col card accent-r"><h3>Test execution tốn thời gian</h3>
+      <p>E2E validation: setup signal, thao tác HMI, xác minh, viết report — đều
+      thủ công. Regression kéo dài nhiều giờ tới nhiều ngày.</p></div>
+    <div class="col card accent-r"><h3>Script phức tạp, khó bảo trì</h3>
+      <p>UI đổi một pixel, spec đổi một dòng — hàng loạt test fail, viết lại
+      script. Chi phí bảo trì tăng mãi.</p></div>
+    <div class="col card accent-r"><h3>Remote validation hạn chế</h3>
+      <p>Phụ thuộc thiết bị vật lý và môi trường lab. Khó kiểm thử từ xa ở quy
+      mô lớn.</p></div>
+  </div>
+  <p class="sub" style="margin-top:26px">Ba nỗi đau này nằm nguyên văn trong đề bài
+  của BTC — và cùng một gốc rễ: <b>máy không biết NHÌN giao diện</b>.</p></div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>2</span></div>
+</section>
+
+<!-- 3. SOLUTION -->
+<section class="slide">
+  <div class="kicker">Giải pháp</div>
+  <h2>Mô tả bằng ngôn ngữ tự nhiên — <em>AI làm phần còn lại</em></h2>
+  <div class="grow">
+    <div class="quote">"Mo Climate, bat AC, dat nhiet do ghe lai 20 do, sau do mo
+    Settings, bat Bluetooth"</div>
+    <div class="flow" style="margin-top:30px">
+      <div class="fstep"><b>Parse</b><span>NL &rarr; các bước atomic</span></div>
+      <div class="fstep"><b>Perceive</b><span>detect + OCR + Set-of-Marks</span></div>
+      <div class="fstep"><b>Plan</b><span>chọn element theo SỐ, không tọa độ</span></div>
+      <div class="fstep"><b>Execute</b><span>tap / swipe / input qua gateway</span></div>
+      <div class="fstep"><b>Verify</b><span>pixel + text + tín hiệu xe</span></div>
+      <div class="fstep"><b>Report</b><span>evidence đầy đủ, root cause</span></div>
+    </div>
+    <div class="cols" style="margin-top:22px">
+      <div class="col card accent-g"><h3>Không script</h3><p>Test case là một câu
+      tiếng Việt. Grounding tại thời điểm thực thi — UI đổi vẫn chạy.</p></div>
+      <div class="col card accent-g"><h3>Không tin, phải chứng minh</h3><p>UI nói
+      20&deg; chưa đủ — tín hiệu HVAC ở tầng xe phải xác nhận 20.0.</p></div>
+      <div class="col card accent-g"><h3>Không chết giữa demo</h3><p>Mọi tầng có
+      fallback: mất mạng, thiếu GPU, thiếu key — hệ degrade và ghi lại minh bạch.</p></div>
+    </div>
+  </div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>3</span></div>
+</section>
+
+<!-- 4. WHY NOT PURE VLM -->
+<section class="slide">
+  <div class="kicker">Quyết định kiến trúc quan trọng nhất</div>
+  <h2>Vì sao <em>không</em> đưa thẳng screenshot cho GPT/Claude tự bấm?</h2>
+  <div class="grow"><div class="cols">
+    <div class="col" style="flex:1.25">
+      <table>
+        <tr><th>Model (ScreenSpot-Pro, grounding)</th><th>Accuracy</th></tr>
+        <tr><td>GPT-4o</td><td class="bad">0.8%</td></tr>
+        <tr><td>Claude Computer Use</td><td class="bad">17.1%</td></tr>
+        <tr><td>OS-Atlas-7B / UGround-V1-7B</td><td class="bad">18.9% / 16.5%</td></tr>
+        <tr><td>UI-TARS-1.5 (SOTA chuyên biệt)</td><td class="warn">61.6%</td></tr>
+        <tr><td><b>OmniParser + GPT-4o</b> (detect trước)</td><td class="good">39.6%
+          <span class="small">(gấp ~50 lần GPT-4o thuần)</span></td></tr>
+      </table>
+      <p class="small" style="margin-top:10px">Nguồn: benchmark ScreenSpot-Pro,
+      Microsoft OmniParser. Số liệu định hướng kiến trúc, không phải cam kết trên UI ô tô.</p>
+    </div>
+    <div class="col">
+      <div class="card accent-c"><h3>Nguyên tắc TEX</h3>
+        <p style="font-size:17px;line-height:1.65;color:var(--text)">
+        Detector chuyên biệt trả lời <b>Ở ĐÂU</b>.<br>
+        LLM chỉ trả lời <b>CHỌN SỐ MẤY</b> trên danh sách đã đánh số
+        (Set-of-Marks).<br><br>
+        <span style="color:var(--muted)">LLM không bao giờ sinh tọa độ. Số sai bị
+        guardrail chặn; tọa độ sai thì chỉ biết khi đã bấm nhầm trên xe.</span></p>
+      </div>
+    </div>
+  </div></div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>4</span></div>
+</section>
+
+<!-- 5. ARCHITECTURE -->
+<section class="slide">
+  <div class="kicker">Kiến trúc</div>
+  <h2>3 khối — 6 agent — 1 đường ranh tích hợp</h2>
+  <div class="grow">
+    <div class="cols">
+      <div class="col card accent-b" style="flex:.8"><h3>Web (Next.js)</h3>
+        <p>Builder kéo thả workflow &middot; chat session với tiến độ realtime
+        (SSE) &middot; card kết quả + report evidence</p></div>
+      <div class="col card accent-c" style="flex:1.6"><h3>AI Multi-Agent (orchestrator + Celery)</h3>
+        <div class="agents" style="margin-top:10px">
+          <div class="agent"><b>Parser</b><span>NL &rarr; steps</span></div>
+          <div class="agent"><b>Planner</b><span>LLM + rules + guardrails</span></div>
+          <div class="agent"><b>Executor</b><span>lệnh thiết bị tất định</span></div>
+          <div class="agent"><b>Verifier</b><span>diff + text + VHAL</span></div>
+          <div class="agent"><b>Self-Healing</b><span>4 tầng phục hồi</span></div>
+          <div class="agent"><b>Reporter</b><span>4 output BTC</span></div>
+        </div></div>
+      <div class="col card accent-o" style="flex:.8"><h3>Automation Server</h3>
+        <p>Contract REST <code>/device/*</code><br><br>
+        Simulator AAOS (dev/demo)<br>ADB &rarr; máy thật / HU<br>VDP/CarSky (đội automation)</p></div>
+    </div>
+    <p class="sub" style="margin-top:20px"><b>AI suy luận — Automation thực thi.</b>
+    AI side chỉ biết contract <code>/device/*</code>: đổi simulator sang Head Unit
+    thật = đổi 1 biến môi trường, không đổi dòng code AI nào.</p>
+  </div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>5</span></div>
+</section>
+
+<!-- 6. PERCEPTION + SoM (real evidence) -->
+<section class="slide">
+  <div class="kicker">Perception — mắt của agent</div>
+  <h2>Set-of-Marks: ảnh thật từ hệ đang chạy</h2>
+  <div class="grow"><div class="cols">
+    <div class="col">
+      <div class="imgframe"><img src="assets/som-day.png" alt="SoM day"></div>
+      <p class="cap">Theme sáng — mỗi element một số, planner chỉ được chọn số</p>
+    </div>
+    <div class="col">
+      <div class="imgframe"><img src="assets/som-night.png" alt="SoM night"></div>
+      <p class="cap">Cùng agent, SAU khi hệ bị đổi theme giữa run — vẫn nhìn được</p>
+    </div>
+    <div class="col" style="flex:.75">
+      <div class="card"><h3>Thang 3 backend</h3>
+        <p><b style="color:var(--cyan)">RT-DETR</b> — đường model của đội:
+        hạ tầng autolabel / train / eval sẵn sàng, fine-tune ~20 epochs
+        (DETR gốc cần ~500)<br><br>
+        <b style="color:var(--green)">Heuristic CV</b> — Canny + saturation +
+        adaptive threshold; fusion 3 cue nâng recall 47% &rarr; 74%, 96% theo
+        click-recall (tái lập được bằng tool trong repo)<br><br>
+        <b style="color:var(--orange)">Oracle</b> — accessibility tree, CHỈ để
+        auto-label + fallback cuối, luôn gắn nhãn minh bạch</p></div>
+    </div>
+  </div></div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>6</span></div>
+</section>
+
+<!-- 7. AUTO-LABEL -->
+<section class="slide">
+  <div class="kicker">Vũ khí bí mật của DETR track</div>
+  <h2>Dataset tự gán nhãn: <em>nghìn ảnh, không tốn công gán tay</em></h2>
+  <div class="grow">
+    <div class="flow">
+      <div class="fstep"><b>Random-walk UI</b><span>tự bấm qua các màn hình,
+        tự đổi theme mỗi 7 ảnh, layout mỗi 23 ảnh</span></div>
+      <div class="fstep"><b>Oracle ground-truth</b><span>uiautomator / layout sim
+        đã BIẾT bbox + class mọi element</span></div>
+      <div class="fstep"><b>COCO dataset</b><span>~1.000 ảnh gán nhãn trong vài
+        phút, split theo ảnh chống leak</span></div>
+      <div class="fstep"><b>Fine-tune RT-DETR</b><span>~30 phút Colab T4,
+        bbox-safe augmentation</span></div>
+      <div class="fstep"><b>Eval</b><span>mAP@0.5 + precision/recall + click
+        accuracy (chuẩn ScreenSpot)</span></div>
+    </div>
+    <div class="cols" style="margin-top:24px">
+      <div class="col card accent-c"><h3>Cùng cách OmniParser xây 67k ảnh</h3>
+        <p>Họ trích DOM tree của webpage; chúng tôi trích accessibility tree của
+        AAOS — áp dụng cho automotive.</p></div>
+      <div class="col card accent-c"><h3>Robustness nằm trong dataset</h3>
+        <p>Theme và layout đổi ngay lúc thu thập — model học chịu biến đổi từ đầu,
+        không phải vá sau.</p></div>
+      <div class="col card accent-c"><h3>Vì sao RT-DETR, không YOLO?</h3>
+        <p>53.1 AP / 108 FPS trên COCO (CVPR 2024) — ngang/hơn YOLO, end-to-end
+        không cần NMS/anchor, đúng sở trường DETR của đội.</p></div>
+    </div>
+  </div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>7</span></div>
+</section>
+
+<!-- 8. VERIFY -->
+<section class="slide">
+  <div class="kicker">Verification — Data + Vision</div>
+  <h2>UI nói gì, <em>tín hiệu xe xác nhận nấy</em></h2>
+  <div class="grow">
+    <div class="cols">
+      <div class="col card accent-b"><h3>1. Vision diff</h3>
+        <p>Trước/sau phải khác nhau với action mutating — bắt "tap không ăn".
+        Mask vùng status bar để đồng hồ không đánh lừa.</p></div>
+      <div class="col card accent-b"><h3>2. Expected text</h3>
+        <p>"AC ON", "20.0" phải đọc được trên màn hình mới (re-detect + OCR,
+        match word-level tiếng Việt không dấu).</p></div>
+      <div class="col card accent-g"><h3>3. Vehicle signal (VHAL)</h3>
+        <p>"dat nhiet do 20" &rarr; <code>HVAC_TEMPERATURE_SET = 20.0</code> ở tầng
+        dữ liệu xe. Cross-vertical bonus của đề.</p></div>
+    </div>
+    <div class="card" style="margin-top:24px">
+      <h3>Log thật từ run đo ngày 26/07 (trên simulator AAOS)</h3>
+      <p style="font-family:Consolas,monospace;font-size:15.5px;line-height:1.8;color:var(--text)">
+      step 3 [success] dat nhiet do ghe lai 20 do &rarr; CLICK (tap "-" x4, tự tính từ 22.0)<br>
+      &nbsp;&nbsp;<span class="good">&#10003;</span> ui_changed &middot;
+      <span class="good">&#10003;</span> expected_text "20.0" &middot;
+      <span class="good">&#10003;</span> HVAC_TEMPERATURE_SET:left = 20.0</p>
+    </div>
+    <p class="sub" style="margin-top:16px">Luật quyết định: check ngữ nghĩa
+    (text/signal) quyết định khi có mặt; thiết bị không có VHAL (điện thoại) thì
+    check tự skip — không fail oan.</p>
+  </div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>8</span></div>
+</section>
+
+<!-- 9. SELF-HEALING -->
+<section class="slide">
+  <div class="kicker">Adaptability — tiêu chí số 3</div>
+  <h2>Self-healing 4 tầng: <em>rẻ trước, đắt sau</em></h2>
+  <div class="grow"><div class="cols">
+    <div class="col" style="flex:1.2">
+      <div class="tierrow"><div class="tier">T1</div><p><b>Re-detect</b> — đổi
+        backend + phóng to 1.5x cứu icon nhỏ (bài học "any resolution" của
+        Ferret-UI)</p></div>
+      <div class="tierrow"><div class="tier">T2</div><p><b>OCR text match</b> —
+        định vị theo nhãn chữ, bỏ qua type prior</p></div>
+      <div class="tierrow"><div class="tier">T3</div><p><b>VLM fallback</b> — gửi
+        ảnh Set-of-Marks, model đa phương thức chọn số</p></div>
+      <div class="tierrow"><div class="tier">T4</div><p><b>Re-plan</b> — lập lại
+        kế hoạch với ngữ cảnh lỗi; retry phải thỏa expected_state GỐC</p></div>
+    </div>
+    <div class="col">
+      <div class="card accent-o"><h3>Demo chaos (đo thật trên simulator)</h3>
+        <p style="font-size:17px;line-height:1.7">Giữa run 6 bước, hệ TỰ đổi giao
+        diện sáng &rarr; tối — đúng ác mộng làm vỡ script truyền thống.</p>
+        <div style="display:flex;gap:26px;margin-top:16px">
+          <div><div class="num good">6/6</div><div class="numlab">bước thành công</div></div>
+          <div><div class="num" style="color:var(--orange)">1</div>
+            <div class="numlab">bước được T4 cứu<br>(MEDIA_PLAYING xác nhận)</div></div>
+        </div></div>
+      <p class="sub" style="margin-top:14px">Mọi lần heal đều ghi vào execution
+      log — adaptability là thứ <b>chấm được bằng số</b>, không phải lời nói.</p>
+    </div>
+  </div></div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>9</span></div>
+</section>
+
+<!-- 10. NUMBERS -->
+<section class="slide">
+  <div class="kicker">Số liệu — đo thật trên simulator AAOS, 26/07/2026</div>
+  <h2>4 output BTC + kỷ luật kỹ thuật</h2>
+  <div class="grow">
+    <div class="cols">
+      <div class="col card accent-g" style="text-align:center"><div class="num good">100%</div>
+        <div class="numlab">completion rate E2E 5 bước tiếng Việt (5/5, verify VHAL đủ)</div></div>
+      <div class="col card accent-c" style="text-align:center"><div class="num" style="color:var(--cyan)">~1.3s</div>
+        <div class="numlab">latency/bước (khoảng 1.2–1.5s), laptop CPU, chưa cần GPU</div></div>
+      <div class="col card accent-b" style="text-align:center"><div class="num" style="color:var(--blue)">47</div>
+        <div class="numlab">unit test (30 lõi vision + 17 gateway), có regression test cho từng bug đã sửa</div></div>
+      <div class="col card accent-o" style="text-align:center"><div class="num" style="color:var(--orange)">13</div>
+        <div class="numlab">tài liệu thiết kế: 1 AD + 12 DD theo chuẩn phần mềm</div></div>
+    </div>
+    <div class="cols" style="margin-top:20px">
+      <div class="col card"><h3>4 output bắt buộc — tự sinh mỗi run</h3>
+        <ul class="checks" style="font-size:16.5px">
+          <li>Step-by-Step Execution Log (JSON + lệnh adb tương đương)</li>
+          <li>Final Task Outcome: Success / Failed</li>
+          <li>Visual State Capture: before / SoM / after mỗi bước</li>
+          <li>Summary Report: report.html tự chứa, root cause, completion rate</li>
+        </ul></div>
+      <div class="col card"><h3>Kỷ luật chất lượng</h3>
+        <p style="font-size:16px;line-height:1.7">Code được review bằng
+        <b>multi-agent nhiều chiều + kiểm chứng đối kháng</b> (verifier chạy code
+        tái hiện từng bug trước khi tin reviewer); mỗi bug xác nhận đều có
+        <b>regression test trong repo</b> chốt chặn. Truncation, degrade,
+        fallback — tất cả khai báo trong log, không có "success giả".</p></div>
+    </div>
+  </div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>10</span></div>
+</section>
+
+<!-- 11. REAL DEVICE -->
+<section class="slide">
+  <div class="kicker">Thiết bị thật / Head Unit</div>
+  <h2>Từ simulator sang xe: <em>đổi 1 biến môi trường</em></h2>
+  <div class="grow"><div class="cols">
+    <div class="col" style="flex:1.15">
+      <div class="card"><h3>Chuỗi đã hardened cho máy thật</h3>
+        <ul class="checks" style="font-size:16px;line-height:1.8">
+          <li>Screenshot: validate PNG, tự sửa lỗi CRLF, fallback /sdcard</li>
+          <li>uiautomator: fallback khi build từ chối /dev/tty</li>
+          <li>Wake + dismiss-keyguard + đọc đúng kích thước Override</li>
+          <li>Text không gõ được (unicode) &rarr; báo lỗi rõ, không gõ rác</li>
+          <li>Điện thoại không có VHAL &rarr; verify tự skip, không fail oan</li>
+        </ul></div>
+      <div class="card" style="margin-top:14px"><h3>Preflight trước demo</h3>
+        <p><code>python preflight.py</code> — chạy đúng chuỗi lệnh agent sẽ dùng,
+        in bảng PASS/FAIL kèm cách sửa. Không lên sân khấu khi chưa xanh.</p></div>
+    </div>
+    <div class="col">
+      <div class="card accent-c"><h3>Đường tích hợp VDP/CarSky</h3>
+        <p style="font-size:16.5px;line-height:1.7">Đội automation chọn một:<br><br>
+        1. Trỏ backend adb vào HU, đối chiếu bảng VHAL property theo tài liệu VDP<br><br>
+        2. Tự implement contract <code>/device/*</code> (13 route, tài liệu sẵn)
+        trên nền tảng riêng<br><br>
+        <span style="color:var(--muted)">Cả hai cách: AI side giữ nguyên 100%.</span></p></div>
+    </div>
+  </div></div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>11</span></div>
+</section>
+
+<!-- 12. DEMO SCRIPT -->
+<section class="slide">
+  <div class="kicker">Demo trực tiếp — 3 cảnh, dưới 4 phút</div>
+  <h2>Những gì quý vị sắp thấy</h2>
+  <div class="grow">
+    <div class="cols">
+      <div class="col card accent-b"><h3>Cảnh 1 — Mắt của agent (45s)</h3>
+        <p>Workflow "Vision Detector": màn hình được tokenize thành danh sách
+        element đánh số — ảnh SoM xuất hiện ngay trong chat.</p></div>
+      <div class="col card accent-b"><h3>Cảnh 2 — E2E tiếng Việt (90s)</h3>
+        <p>Gõ 1 câu 5 bước. Chat tường thuật realtime từng bước; mở report.html:
+        mỗi bước 3 check xanh, kể cả tín hiệu HVAC ở tầng xe.</p></div>
+      <div class="col card accent-o"><h3>Cảnh 3 — Đổi giao diện giữa run (60s)</h3>
+        <p>Hệ tự flip theme sáng &rarr; tối giữa chừng. Agent re-detect bằng vision,
+        self-healing cứu bước lỗi — banner "Adaptability event" trong report.</p></div>
+    </div>
+    <div style="margin-top:22px;flex:1;min-height:0" class="imgframe">
+      <img src="assets/media-after.png" alt="media after" style="height:100%;object-fit:cover;object-position:top">
+    </div>
+    <p class="cap">Evidence thật (simulator): màn Media theme đêm sau bước "phat nhac" được T4 cứu — MEDIA_PLAYING = true</p>
+  </div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>12</span></div>
+</section>
+
+<!-- 13. ROADMAP -->
+<section class="slide">
+  <div class="kicker">Roadmap và tầm nhìn</div>
+  <h2>Từ hackathon đến <em>nền tảng kiểm thử Embedded</em></h2>
+  <div class="grow">
+    <div class="cols">
+      <div class="col card"><h3>Tuần tới (vòng 2)</h3>
+        <p>Train RT-DETR trên dataset VDP thật (hạ tầng sẵn, ~30 phút GPU) &rarr;
+        công bố mAP + click accuracy của đội &middot; PaddleOCR thay oracle-text
+        &middot; đối chiếu VHAL với tài liệu VDP</p></div>
+      <div class="col card"><h3>Demo Day</h3>
+        <p>Live E2E trên HU + chaos self-healing + dashboard số liệu &middot;
+        report evidence in được nộp BTC</p></div>
+      <div class="col card"><h3>Sau cuộc thi</h3>
+        <p>Giữ nguyên Core 6-agent; onboard dự án Embedded mới = chạy lại
+        auto-label + thay bảng synonyms/VHAL — vài giờ, không phải vài tháng</p></div>
+    </div>
+    <div class="quote" style="margin-top:26px">Giá trị không nằm ở hiểu CAN signal
+    hay UI riêng lẻ — mà ở việc nối chúng thành quy trình kiểm thử end-to-end tự
+    động, để AI đảm nhiệm vai trò một Test Engineer hoàn chỉnh.</div>
+    <h2 style="margin-top:30px;text-align:center">Cảm ơn quý vị — mời đặt câu hỏi</h2>
+  </div>
+  <div class="footer"><span>TEX — Vision UI Navigation Agent</span><span>13</span></div>
+</section>
+
+</div>
+<div class="counter" id="counter">1 / 13</div>
+<div class="hint">&larr; &rarr; hoặc Space để chuyển slide &middot; in ra PDF bằng Ctrl+P</div>
+<script>
+  const slides = [...document.querySelectorAll('.slide')];
+  let cur = Math.min(Math.max(parseInt(location.hash.slice(1)) || 1, 1), slides.length) - 1;
+  // clamp, no wrap-around: pressing "next" on the closing slide must not jump
+  // back to the title mid-Q&A
+  function show(i) {
+    cur = Math.min(Math.max(i, 0), slides.length - 1);
+    slides.forEach((s, j) => s.classList.toggle('active', j === cur));
+    document.getElementById('counter').textContent = `${cur + 1} / ${slides.length}`;
+    history.replaceState(null, '', '#' + (cur + 1));
+  }
+  addEventListener('keydown', (e) => {
+    if (['ArrowRight', ' ', 'PageDown'].includes(e.key)) { e.preventDefault(); show(cur + 1); }
+    if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); show(cur - 1); }
+    if (e.key === 'Home') show(0);
+    if (e.key === 'End') show(slides.length - 1);
+  });
+  // click navigation only on the screen edges - a stray click mid-slide while
+  // pointing at content must not change the slide
+  addEventListener('click', (e) => {
+    if (e.target.closest('a')) return;
+    const x = e.clientX / innerWidth;
+    if (x > 0.88) show(cur + 1);
+    else if (x < 0.12) show(cur - 1);
+  });
+  show(cur);
+</script>
+</body>
+</html>

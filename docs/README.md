@@ -11,6 +11,12 @@ Reference docs for the workflow builder + multi-agent backend.
 | [security.md](security.md) | Threat model, what is enforced in code, and what must be configured per deployment. |
 | [deployment.md](deployment.md) | Running the two backend stacks on different machines, with the web app on a third host. |
 | [adding-a-tool.md](adding-a-tool.md) | Add a new tool (unit) or category to the ai-multi-agent node registry. The one-file-plus-one-line flow. |
+| [design/](design/README.md) | AD/DD design set: Architecture Design + Detailed Design per feature (12 DDs) for the vision agent. |
+| [vision-agent.md](vision-agent.md) | Vision-Based UI Navigation Agent (challenge #7): architecture, the 6 TEX agents, device gateway contract, how to run/demo, DETR track. |
+| [vision-handbook.md](vision-handbook.md) | CV knowledge from basics to advanced (Vietnamese), every concept mapped to a file/function in this repo. The study guide. |
+| [vision-presentation.md](vision-presentation.md) | Pitch script, demo run-through, numbers to memorize, and expected judge Q&A with answers. |
+| [presentation/slides.html](presentation/slides.html) | The presentation deck itself (open in a browser; arrow keys; Ctrl+P for PDF). |
+| [device-runbook.md](device-runbook.md) | Running on a real Android device / Head Unit: preflight, adb backend, VDP integration, troubleshooting. |
 
 ## The pieces at a glance
 
