@@ -21,3 +21,11 @@ node_modules/
 *.pem
 ai-multi-agent/artifacts/*
 ai-multi-agent/tests/*
+# Log files
+*.log
+
+# Archives
+*.7z
+
+# Demo media
+demo_media/

@@ -1,0 +1,3 @@
+sudo docker login registry.hackathon-1.carsky.io 
+-u "m2m-f43056e6-5833-4659-8a77-1a7cdd472b98-login" -p "hHZtCtLDRn9erWKsAvOyCiHKkYQSYKLu"
+curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Basic bTJtLWY0MzA1NmU2LTU4MzMtNDY1OS04YTc3LTFhN2NkZDQ3MmI5OC1sb2dpbjpoSFp0Q3RMRFJuOWVyV0tzQXZPeUNpSEtrWVFTWUtMdQ" https://registry.hackathon-1.carsky.io/v2/

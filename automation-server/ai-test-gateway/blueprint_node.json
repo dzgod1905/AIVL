@@ -1,0 +1,32 @@
+{
+  "id": "ai_test_gateway",
+  "label": "AI Test Execution Server",
+  "nodeType": "container",
+  "config": {
+    "container": {
+      "image": "registry.hackathon-1.carsky.io/ai-test-gateway:latest",
+      "exposedPorts": [
+        {
+          "name": "http",
+          "port": 8000,
+          "protocol": "http"
+        }
+      ],
+      "kuksaIntercepts": {
+        "kuksa": "kuksa_broker_node:55555"
+      }
+    }
+  },
+  "pins": {
+    "kuksa_pin": {
+      "type": "kuksa",
+      "direction": "OUTPUT",
+      "target": "kuksa_broker_node"
+    },
+    "ethernet_pin": {
+      "type": "ethernet",
+      "direction": "OUTPUT",
+      "target": "eth_bridge_node"
+    }
+  }
+}

@@ -76,14 +76,23 @@ if not _API_TOKEN:
                 "(dev only). Set it before any multi-machine deployment.")
 
 # The one device instance this server fronts:
-#   sim  built-in AAOS simulator (default; needs no hardware)
-#   adb  a real Android device / AAOS emulator over adb (USB debugging on;
-#        optional ADB_SERIAL / ADB_PATH). Same interface, zero AI-side changes.
+#   sim      built-in AAOS simulator (default; needs no hardware)
+#   adb      a real Android device / AAOS emulator over adb (USB debugging on;
+#            optional ADB_SERIAL / ADB_PATH). Same interface, zero AI-side changes.
+#   gateway  proxy to ai-test-gateway REST API on CarSky cloud (no ADB needed;
+#            optional GATEWAY_URL / GATEWAY_TIMEOUT). Same interface, zero
+#            AI-side changes.
 DEVICE_BACKEND = os.getenv("DEVICE_BACKEND", "sim").strip() or "sim"
 if DEVICE_BACKEND == "adb":
     from adb_device import AdbDevice
     device = AdbDevice(serial=os.getenv("ADB_SERIAL", "").strip() or None,
                        adb_path=os.getenv("ADB_PATH", "adb").strip() or "adb")
+elif DEVICE_BACKEND == "gateway":
+    from gateway_device import GatewayDevice
+    device = GatewayDevice(
+        base_url=os.getenv("GATEWAY_URL", "http://localhost:8000").strip(),
+        timeout=float(os.getenv("GATEWAY_TIMEOUT", "60")),
+    )
 else:
     device = SimAAOS()
 

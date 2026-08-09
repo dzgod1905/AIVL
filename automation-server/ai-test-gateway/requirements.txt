@@ -1,0 +1,6 @@
+fastapi>=0.110,<1
+uvicorn[standard]>=0.29,<1
+pydantic>=2.0,<3
+pure-python-adb>=0.3.0.dev0,<1
+kuksa-client>=0.4,<1
+
