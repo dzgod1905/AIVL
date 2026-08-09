@@ -1,0 +1,53 @@
+VERSION ""
+
+
+NS_ : 
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVDATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIG_MUL_VAL_
+
+BS_:
+
+BU_: ECM EAT TCU VHAC Gateway
+
+
+BO_ 256 EngineData: 8 ECM
+	SG_ EngineRPM : 0|16@1+ (1,0) [0|8000] "RPM" Gateway
+
+BO_ 257 VehicleData: 8 EAT
+	SG_ VehicleSpeed : 0|16@1+ (0.1,0) [0|250] "km/h" Gateway
+
+BO_ 258 TransmissionData: 8 TCU
+	SG_ GearSelection : 0|8@1+ (1,0) [0|3] "" Gateway
+
+BO_ 259 ClimateData: 8 VHAC
+	SG_ TargetTemp : 0|8@1+ (0.5,0) [16|30] "degC" Gateway
+	SG_ ACState : 8|1@1+ (1,0) [0|1] "" Gateway
+
+
+VAL_ 258 GearSelection 0 "PARK" 1 "REVERSE" 2 "NEUTRAL" 3 "DRIVE" ;
+VAL_ 259 ACState 0 "OFF" 1 "ON" ;
+
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_ "GenMsgCycleTime" BO_ 256 50;
+BA_ "GenMsgCycleTime" BO_ 257 50;
+BA_ "GenMsgCycleTime" BO_ 258 100;
+BA_ "GenMsgCycleTime" BO_ 259 100;

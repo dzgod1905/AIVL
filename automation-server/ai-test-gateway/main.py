@@ -1,669 +1,657 @@
 """
-AI Test Execution Gateway Server
-=================================
-FastAPI server running as a Container Node in CarSky Platform.
-Provides RESTful APIs for AI Test Agents to control vehicle signals (CAN/LIN)
-via KUKSA Broker and Android Automotive OS screens via ADB.
+Automation Test Server — CarSky Platform
+========================================
+FastAPI backend tích hợp:
+  • CAN Bus reader (python-can + cantools) — đọc vcan0, decode signals, lưu cache
+  • Zenoh publisher — gửi tín hiệu GPIO ảo qua mạng LAN
+  • ADB controller (adbutils) — tap, swipe, screenshot, screen record
 """
+
+from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import subprocess
-import tempfile
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
-from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field
+import can
+import cantools
+import zenoh
+from adbutils import AdbClient, AdbDevice
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
 
-# ---------------------------------------------------------------------------
+# ──────────────────────────────────────────────────────────────
 # Configuration
-# ---------------------------------------------------------------------------
-KUKSA_BROKER_HOST = os.getenv("KUKSA_BROKER_HOST", "kuksa_broker_node")
-KUKSA_BROKER_PORT = int(os.getenv("KUKSA_BROKER_PORT", "55555"))
-ANDROID_ADB_HOST = os.getenv("ANDROID_ADB_HOST", "skycraft_android_node")
-ANDROID_ADB_PORT = int(os.getenv("ANDROID_ADB_PORT", "5555"))
-ADB_MAX_RETRIES = int(os.getenv("ADB_MAX_RETRIES", "5"))
-ADB_RETRY_DELAY = float(os.getenv("ADB_RETRY_DELAY", "2.0"))
-RECORDING_DIR = Path(os.getenv("RECORDING_DIR", "/tmp/recordings"))
+# ──────────────────────────────────────────────────────────────
+CAN_INTERFACE: str = "vcan0"
+DBC_FILE_PATH: str = "/app/aivl.dbc"
 
-logger = logging.getLogger("ai_test_gateway")
+ADB_HOST: str = "10.99.0.10"
+ADB_PORT: int = 5555
+
+RECORD_OUTPUT_PATH: str = "/sdcard/record.mp4"
+LOCAL_RECORD_PATH: str = "/tmp/record.mp4"
+
+# ──────────────────────────────────────────────────────────────
+# Logging
+# ──────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+logger = logging.getLogger("automation_server")
 
-# ---------------------------------------------------------------------------
-# KUKSA gRPC Client Wrapper
-# ---------------------------------------------------------------------------
+# ──────────────────────────────────────────────────────────────
+# Global State
+# ──────────────────────────────────────────────────────────────
+# CAN signal cache: { "MessageName": { "SignalName": value, ... }, ... }
+can_cache: Dict[str, Dict[str, Any]] = {}
+can_cache_lock = threading.Lock()
 
-class KuksaClientWrapper:
-    """Thin wrapper around kuksa-client for VSS Databroker gRPC communication."""
+zenoh_session: Optional[zenoh.Session] = None
+adb_device: Optional[AdbDevice] = None
+record_proc: Optional[subprocess.Popen] = None
+db: Optional[cantools.db.Database] = None
 
-    def __init__(self) -> None:
-        self._client = None
-        self._connected = False
 
-    async def connect(self) -> None:
-        """Establish gRPC connection to KUKSA Databroker."""
+# ──────────────────────────────────────────────────────────────
+# CAN Bus Background Reader
+# ──────────────────────────────────────────────────────────────
+def _can_reader_thread() -> None:
+    """
+    Chạy liên tục trên một luồng riêng.
+    Đọc từng frame từ vcan0, decode bằng cantools, cập nhật can_cache.
+    Frame có arbitration_id không nằm trong DBC sẽ bị bỏ qua (silent).
+    """
+    logger.info("CAN reader thread started on interface '%s'", CAN_INTERFACE)
+    try:
+        bus = can.interface.Bus(channel=CAN_INTERFACE, bustype="socketcan")
+    except Exception as exc:
+        logger.error("Failed to open CAN interface '%s': %s", CAN_INTERFACE, exc)
+        return
+
+    while True:
         try:
-            from kuksa_client.grpc import VSSClient  # type: ignore[import-untyped]
+            msg = bus.recv(timeout=1.0)
+            if msg is None:
+                continue
 
-            self._client = VSSClient(
-                host=KUKSA_BROKER_HOST,
-                port=KUKSA_BROKER_PORT,
-            )
-            # kuksa-client 0.5.x uses connect()/disconnect()
-            self._client.connect()
-            self._connected = True
-            logger.info(
-                "Connected to KUKSA Broker at %s:%s",
-                KUKSA_BROKER_HOST,
-                KUKSA_BROKER_PORT,
-            )
-        except Exception as exc:
-            self._connected = False
-            logger.warning("KUKSA connection failed: %s", exc)
-
-    async def disconnect(self) -> None:
-        if self._client:
             try:
-                self._client.disconnect()
-            except Exception:
+                decoded_msg = db.decode_message(msg.arbitration_id, msg.data)
+                can_msg_def = db.get_message_by_frame_id(msg.arbitration_id)
+                message_name: str = can_msg_def.name
+
+                with can_cache_lock:
+                    can_cache[message_name] = {
+                        k: (float(v) if isinstance(v, (int, float)) else v)
+                        for k, v in decoded_msg.items()
+                    }
+            except KeyError:
+                # ID không có trong DBC — bỏ qua silently
                 pass
-            self._connected = False
+            except Exception:
+                # Decode lỗi (frame ngắn, giá trị ngoài range, v.v.) — bỏ qua
+                pass
 
-    def _ensure_connected(self) -> None:
-        if not self._connected or self._client is None:
-            raise HTTPException(
-                status_code=503,
-                detail="KUKSA Broker is not connected. Retry later.",
-            )
-
-    async def set_current_value(self, path: str, value) -> None:  # noqa: ANN001
-        """Publish a current value to a VSS path (CAN signal)."""
-        self._ensure_connected()
-        try:
-            from kuksa_client.grpc import Datapoint  # type: ignore[import-untyped]
-
-            self._client.set_current_values({path: Datapoint(value=value)})
-            logger.info("SET current %s = %s", path, value)
+        except can.CanError as exc:
+            logger.warning("CAN read error: %s — retrying in 2s", exc)
+            time.sleep(2)
         except Exception as exc:
-            logger.error("Failed to set current value: %s", exc)
-            raise HTTPException(status_code=500, detail=str(exc))
+            logger.error("Unexpected error in CAN reader: %s", exc)
+            time.sleep(2)
 
-    async def set_target_value(self, path: str, value) -> None:  # noqa: ANN001
-        """Actuate a target value on a VSS path (LIN actuator)."""
-        self._ensure_connected()
+
+# ──────────────────────────────────────────────────────────────
+# Lifespan (startup / shutdown)
+# ──────────────────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Khởi tạo tất cả tài nguyên khi server start, dọn dẹp khi shutdown."""
+    global zenoh_session, adb_device, db
+
+    # 1. Load DBC
+    logger.info("Loading DBC file: %s", DBC_FILE_PATH)
+    try:
+        db = cantools.db.load_file(DBC_FILE_PATH)
+        logger.info("DBC loaded — %d messages defined", len(db.messages))
+    except Exception as exc:
+        logger.error("Failed to load DBC file: %s", exc)
+
+    # 2. Open Zenoh Session
+    logger.info("Opening Zenoh session...")
+    try:
+        cfg = zenoh.Config()
+        zenoh_session = zenoh.open(cfg)
+        logger.info("Zenoh session opened")
+    except Exception as exc:
+        logger.error("Failed to open Zenoh session: %s", exc)
+
+    # 3. Connect ADB
+    logger.info("Connecting ADB to %s:%d...", ADB_HOST, ADB_PORT)
+    try:
+        client = AdbClient(host="127.0.0.1", port=5037)
+        client.connect(f"{ADB_HOST}:{ADB_PORT}")
+        adb_device = client.device(f"{ADB_HOST}:{ADB_PORT}")
+        logger.info("ADB connected: serial=%s", adb_device.serial)
+    except Exception as exc:
+        logger.error("Failed to connect ADB: %s", exc)
+
+    # 4. Start CAN reader thread (daemon)
+    if db is not None:
+        t = threading.Thread(target=_can_reader_thread, daemon=True, name="can-reader")
+        t.start()
+        logger.info("CAN reader thread launched")
+    else:
+        logger.warning("CAN reader NOT started — DBC load failed")
+
+    yield  # server đang chạy
+
+    # Shutdown
+    logger.info("Shutting down...")
+    if zenoh_session is not None:
         try:
-            from kuksa_client.grpc import Datapoint  # type: ignore[import-untyped]
-
-            self._client.set_target_values({path: Datapoint(value=value)})
-            logger.info("ACTUATE target %s = %s", path, value)
-        except Exception as exc:
-            logger.error("Failed to set target value: %s", exc)
-            raise HTTPException(status_code=500, detail=str(exc))
-
-    async def get_current_values(self, paths: list[str]) -> dict:
-        """Read current values from multiple VSS paths."""
-        self._ensure_connected()
-        try:
-            entries = self._client.get_current_values(paths)
-            result = {}
-            for path, dp in entries.items():
-                result[path] = dp.value if dp else None
-            return result
-        except Exception as exc:
-            logger.error("Failed to get current values: %s", exc)
-            raise HTTPException(status_code=500, detail=str(exc))
-
-
-kuksa = KuksaClientWrapper()
-
-# ---------------------------------------------------------------------------
-# ADB Helper (pure-python-adb with CLI fallback + auto-retry)
-# ---------------------------------------------------------------------------
-
-class ADBController:
-    """Manages ADB connections to the Skycraft Android Automotive VM."""
-
-    def __init__(self) -> None:
-        self._device = None
-        self._adb_client = None
-        self._recording_task_running = False
-        self._remote_video_path = "/sdcard/ai_test_clip.mp4"
-
-    # ---- connection management ----
-
-    async def connect(self) -> None:
-        """Connect to Android device with retry logic."""
-        for attempt in range(1, ADB_MAX_RETRIES + 1):
-            try:
-                self._connect_once()
-                logger.info(
-                    "ADB connected to %s:%s (attempt %d)",
-                    ANDROID_ADB_HOST,
-                    ANDROID_ADB_PORT,
-                    attempt,
-                )
-                return
-            except Exception as exc:
-                logger.warning(
-                    "ADB connection attempt %d/%d failed: %s",
-                    attempt,
-                    ADB_MAX_RETRIES,
-                    exc,
-                )
-                if attempt < ADB_MAX_RETRIES:
-                    await asyncio.sleep(ADB_RETRY_DELAY)
-        logger.error("All ADB connection attempts exhausted.")
-
-    def _connect_once(self) -> None:
-        """Single connection attempt using pure-python-adb."""
-        from ppadb.client import Client as AdbClient  # type: ignore[import-untyped]
-
-        # Ensure adb server is running
-        subprocess.run(["adb", "start-server"], check=False, capture_output=True)
-
-        self._adb_client = AdbClient(host="127.0.0.1", port=5037)
-        # Connect to remote device
-        subprocess.run(
-            ["adb", "connect", f"{ANDROID_ADB_HOST}:{ANDROID_ADB_PORT}"],
-            check=True,
-            capture_output=True,
-        )
-        devices = self._adb_client.devices()
-        if not devices:
-            raise ConnectionError("No ADB devices found after connect.")
-        self._device = devices[0]
-
-    async def _ensure_device(self) -> None:
-        """Lazily reconnect if device handle is lost."""
-        if self._device is None:
-            await self.connect()
-        if self._device is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Android device is not reachable via ADB.",
-            )
-
-    # ---- shell helpers ----
-
-    async def _shell(self, cmd: str) -> str:
-        """Run a shell command on the device with auto-retry on disconnect."""
-        await self._ensure_device()
-        try:
-            result = self._device.shell(cmd)
-            return result if isinstance(result, str) else result.decode()
-        except Exception:
-            logger.warning("ADB shell failed, attempting reconnect…")
-            self._device = None
-            await self._ensure_device()
-            result = self._device.shell(cmd)
-            return result if isinstance(result, str) else result.decode()
-
-    # ---- touch / swipe ----
-
-    async def tap(self, x: int, y: int) -> None:
-        await self._shell(f"input tap {x} {y}")
-
-    async def swipe(
-        self,
-        sx: int,
-        sy: int,
-        ex: int,
-        ey: int,
-        duration_ms: int = 300,
-    ) -> None:
-        await self._shell(f"input swipe {sx} {sy} {ex} {ey} {duration_ms}")
-
-    async def input_text(self, text: str) -> None:
-        """Type text using adb shell input text. Handles spaces."""
-        # Replace spaces with %s for adb input text
-        safe_text = text.replace(" ", "%s")
-        await self._shell(f"input text {safe_text}")
-
-    async def reset(self) -> None:
-        """Wake up, dismiss keyguard, and go to home screen."""
-        await self._shell("input keyevent KEYCODE_WAKEUP")
-        await self._shell("wm dismiss-keyguard")
-        await self._shell("input keyevent KEYCODE_HOME")
-
-    async def get_elements(self) -> list[dict]:
-        """Dump UI hierarchy and parse it into a list of elements."""
-        import xml.etree.ElementTree as ET
-        
-        # Try dumping directly to stdout
-        out = await self._shell("uiautomator dump /dev/tty")
-        if "UI hierchary dumped to" not in out and out.strip().startswith("<?xml"):
-            xml_str = out
-        else:
-            # Fallback to file dump if stdout fails
-            await self._shell("uiautomator dump /sdcard/window_dump.xml")
-            xml_str = await self._shell("cat /sdcard/window_dump.xml")
-            await self._shell("rm /sdcard/window_dump.xml")
-            
-        if not xml_str.strip().startswith("<?xml"):
-            return []
-            
-        try:
-            root = ET.fromstring(xml_str.strip())
-            els = []
-            
-            def _traverse(node: ET.Element):
-                bounds_str = node.attrib.get("bounds", "")
-                if bounds_str and bounds_str != "[0,0][0,0]":
-                    # Parse "[x1,y1][x2,y2]"
-                    import re
-                    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds_str)
-                    if m:
-                        x1, y1, x2, y2 = map(int, m.groups())
-                        els.append({
-                            "type": node.attrib.get("class", "").split(".")[-1],
-                            "text": node.attrib.get("text", "") or node.attrib.get("content-desc", ""),
-                            "bbox": [x1, y1, x2, y2],
-                            "state": "checked" if node.attrib.get("checked") == "true" else None,
-                            "id": node.attrib.get("resource-id", ""),
-                        })
-                for child in node:
-                    _traverse(child)
-                    
-            _traverse(root)
-            return els
-        except Exception as exc:
-            logger.error("Failed to parse uiautomator xml: %s", exc)
-            return []
-
-    # ---- screenshot ----
-
-    async def screenshot_png(self) -> bytes:
-        """Capture a screenshot and return raw PNG bytes."""
-        await self._ensure_device()
-        try:
-            result = self._device.screencap()
-            if result:
-                return bytes(result)
+            zenoh_session.close()
         except Exception:
             pass
-
-        # Fallback: use CLI
-        tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-        tmp.close()
-        try:
-            subprocess.run(
-                [
-                    "adb",
-                    "-s",
-                    f"{ANDROID_ADB_HOST}:{ANDROID_ADB_PORT}",
-                    "exec-out",
-                    "screencap",
-                    "-p",
-                ],
-                stdout=open(tmp.name, "wb"),
-                check=True,
-            )
-            return Path(tmp.name).read_bytes()
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
-
-    # ---- screen recording ----
-
-    def _run_screenrecord_blocking(self) -> None:
-        """Blocking call executed inside a FastAPI BackgroundTask."""
-        try:
-            subprocess.run(
-                [
-                    "adb",
-                    "-s",
-                    f"{ANDROID_ADB_HOST}:{ANDROID_ADB_PORT}",
-                    "shell",
-                    "screenrecord",
-                    "--time-limit",
-                    "30",
-                    self._remote_video_path,
-                ],
-                capture_output=True,
-            )
-        except Exception as exc:
-            logger.error("screenrecord background task error: %s", exc)
-        finally:
-            self._recording_task_running = False
-            logger.info("screenrecord background task finished.")
-
-    async def start_recording(self, background_tasks: BackgroundTasks) -> None:
-        if self._recording_task_running:
-            raise HTTPException(
-                status_code=409,
-                detail="A recording session is already in progress.",
-            )
-        await self._ensure_device()
-        # Remove old file if present
-        await self._shell(f"rm -f {self._remote_video_path}")
-        self._recording_task_running = True
-        background_tasks.add_task(self._run_screenrecord_blocking)
-        logger.info("Screen recording started → %s", self._remote_video_path)
-
-    async def stop_and_download(self) -> Path:
-        """Stop recording by killing screenrecord on device, pull file, return local path."""
-        # Kill screenrecord process on the Android device
-        await self._shell("pkill -f screenrecord || true")
-        self._recording_task_running = False
-
-        # Grace period for the file to flush on device
-        await asyncio.sleep(1.5)
-
-        RECORDING_DIR.mkdir(parents=True, exist_ok=True)
-        local_path = RECORDING_DIR / f"recording_{int(time.time())}.mp4"
-        subprocess.run(
-            [
-                "adb",
-                "-s",
-                f"{ANDROID_ADB_HOST}:{ANDROID_ADB_PORT}",
-                "pull",
-                self._remote_video_path,
-                str(local_path),
-            ],
-            check=True,
-            capture_output=True,
-        )
-        logger.info("Recording pulled to %s", local_path)
-        return local_path
+    if record_proc is not None and record_proc.poll() is None:
+        record_proc.terminate()
+    logger.info("Shutdown complete")
 
 
-adb_ctrl = ADBController()
-
-# ---------------------------------------------------------------------------
-# FastAPI Application
-# ---------------------------------------------------------------------------
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):  # noqa: ARG001, ANN001
-    """Startup / shutdown lifecycle."""
-    logger.info("🚀 AI Test Execution Gateway starting up…")
-    await kuksa.connect()
-    await adb_ctrl.connect()
-    yield
-    logger.info("🛑 AI Test Execution Gateway shutting down…")
-    await kuksa.disconnect()
-
-
+# ──────────────────────────────────────────────────────────────
+# FastAPI App
+# ──────────────────────────────────────────────────────────────
 app = FastAPI(
-    title="AI Test Execution Gateway",
-    description=(
-        "RESTful API gateway for AI Test Agents to control vehicle signals "
-        "(CAN / LIN via KUKSA Broker) and Android Automotive OS screens "
-        "(touch, screenshot, screen recording via ADB) inside CarSky Platform."
-    ),
+    title="CarSky Automation Test Server",
+    description="CAN Bus reader · Zenoh GPIO publisher · ADB Android controller",
     version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
     lifespan=lifespan,
 )
 
-# ---------------------------------------------------------------------------
-# Pydantic Models
-# ---------------------------------------------------------------------------
+
+# ──────────────────────────────────────────────────────────────
+# Helpers
+# ──────────────────────────────────────────────────────────────
+def _require_adb() -> AdbDevice:
+    if adb_device is None:
+        raise HTTPException(status_code=503, detail="ADB device not connected")
+    return adb_device
 
 
-class SetSignalRequest(BaseModel):
-    signal_path: str = Field(..., examples=["Vehicle.Speed"])
-    value: float = Field(..., examples=[65.0])
+def _require_zenoh() -> zenoh.Session:
+    if zenoh_session is None:
+        raise HTTPException(status_code=503, detail="Zenoh session not available")
+    return zenoh_session
 
 
-class SetSignalResponse(BaseModel):
-    status: str = "success"
-    signal: str
+def _zenoh_publish(session: zenoh.Session, key: str, value: str) -> None:
+    session.put(key, value.encode())
+
+
+# ──────────────────────────────────────────────────────────────
+# A. CAN Bus Endpoints
+# ──────────────────────────────────────────────────────────────
+
+@app.get(
+    "/api/can/latest",
+    summary="Lấy toàn bộ CAN signals mới nhất",
+    tags=["CAN Bus"],
+)
+async def get_can_latest() -> Dict[str, Any]:
+    """
+    Trả về toàn bộ Message và Signal đã decode từ CAN Bus.
+
+    Ví dụ:
+    ```json
+    {
+        "VehicleData": {"VehicleSpeed": 120.0},
+        "EngineData": {"EngineRPM": 3000.0}
+    }
+    ```
+    """
+    with can_cache_lock:
+        snapshot = dict(can_cache)
+    if not snapshot:
+        return {"detail": "No CAN data received yet", "data": {}}
+    return snapshot
+
+
+@app.get(
+    "/api/can/{message_name}/{signal_name}",
+    summary="Lấy giá trị một Signal cụ thể",
+    tags=["CAN Bus"],
+)
+async def get_can_signal(message_name: str, signal_name: str) -> Dict[str, Any]:
+    """
+    Lấy giá trị của `signal_name` trong `message_name` từ cache.
+    - **404** nếu Message hoặc Signal chưa có dữ liệu.
+    """
+    with can_cache_lock:
+        msg_data = can_cache.get(message_name)
+
+    if msg_data is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Message '{message_name}' not found in cache. "
+                   "No frame received yet or message not in DBC.",
+        )
+
+    if signal_name not in msg_data:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Signal '{signal_name}' not found in message '{message_name}'. "
+                   f"Available signals: {list(msg_data.keys())}",
+        )
+
+    return {
+        "message": message_name,
+        "signal": signal_name,
+        "value": msg_data[signal_name],
+    }
+
+
+# ──────────────────────────────────────────────────────────────
+# B. GPIO via Zenoh
+# ──────────────────────────────────────────────────────────────
+
+class SpeedPayload(BaseModel):
     value: float
 
 
-class SetHvacTempRequest(BaseModel):
-    temperature: float = Field(..., examples=[24.5])
-
-
-class SetHvacTempResponse(BaseModel):
-    status: str = "success"
-    action: str = "set_lin_hvac_temp"
+class RpmPayload(BaseModel):
     value: float
 
 
-class TelemetryResponse(BaseModel):
-    speed_kmh: Optional[float] = None
-    hvac_temp_degc: Optional[float] = None
+class AcPayload(BaseModel):
+    temp: float
+    ac_on: int  # 0 = OFF, 1 = ON
 
 
-class TouchRequest(BaseModel):
-    x: int = Field(..., ge=0, examples=[500])
-    y: int = Field(..., ge=0, examples=[800])
+@app.post(
+    "/api/gpio/speed",
+    summary="Publish tốc độ xe qua Zenoh",
+    tags=["GPIO / Zenoh"],
+)
+async def gpio_speed(payload: SpeedPayload):
+    """Publish `value` (km/h) lên Zenoh topic **auto/eat/speed**."""
+    session = _require_zenoh()
+    await asyncio.get_event_loop().run_in_executor(
+        None, _zenoh_publish, session, "auto/eat/speed", str(payload.value)
+    )
+    return {"published": True, "topic": "auto/eat/speed", "value": payload.value}
 
 
-class TouchResponse(BaseModel):
-    status: str = "success"
-    action: str = "tap"
+@app.post(
+    "/api/gpio/rpm",
+    summary="Publish RPM động cơ qua Zenoh",
+    tags=["GPIO / Zenoh"],
+)
+async def gpio_rpm(payload: RpmPayload):
+    """Publish `value` (RPM) lên Zenoh topic **auto/ecm/rpm**."""
+    session = _require_zenoh()
+    await asyncio.get_event_loop().run_in_executor(
+        None, _zenoh_publish, session, "auto/ecm/rpm", str(payload.value)
+    )
+    return {"published": True, "topic": "auto/ecm/rpm", "value": payload.value}
+
+
+@app.post(
+    "/api/gpio/ac",
+    summary="Publish trạng thái điều hòa qua Zenoh",
+    tags=["GPIO / Zenoh"],
+)
+async def gpio_ac(payload: AcPayload):
+    """
+    Publish nhiệt độ và trạng thái AC lên 2 topic Zenoh:
+    - **auto/vhac/temp** ← `temp`
+    - **auto/vhac/ac**   ← `ac_on`
+    """
+    session = _require_zenoh()
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(
+        None, _zenoh_publish, session, "auto/vhac/temp", str(payload.temp)
+    )
+    await loop.run_in_executor(
+        None, _zenoh_publish, session, "auto/vhac/ac", str(payload.ac_on)
+    )
+    return {
+        "published": True,
+        "topics": {
+            "auto/vhac/temp": payload.temp,
+            "auto/vhac/ac": payload.ac_on,
+        },
+    }
+
+
+# ──────────────────────────────────────────────────────────────
+# C. Android ADB Control
+# ──────────────────────────────────────────────────────────────
+
+class TapPayload(BaseModel):
     x: int
     y: int
 
 
-class SwipeRequest(BaseModel):
-    start_x: int = Field(..., ge=0, examples=[100])
-    start_y: int = Field(..., ge=0, examples=[500])
-    end_x: int = Field(..., ge=0, examples=[800])
-    end_y: int = Field(..., ge=0, examples=[500])
-    duration_ms: int = Field(300, ge=50, examples=[300])
+class SwipePayload(BaseModel):
+    x1: int
+    y1: int
+    x2: int
+    y2: int
 
 
-class SwipeResponse(BaseModel):
-    status: str = "success"
-    action: str = "swipe"
+@app.post(
+    "/api/android/tap",
+    summary="Gửi lệnh tap tới Android Automotive",
+    tags=["Android ADB"],
+)
+async def android_tap(payload: TapPayload):
+    """Thực hiện `adb shell input tap x y` trên màn hình Android Automotive."""
+    device = _require_adb()
+    try:
+        await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: device.shell(f"input tap {payload.x} {payload.y}"),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ADB tap failed: {exc}")
+    return {"action": "tap", "x": payload.x, "y": payload.y, "status": "ok"}
 
 
-class TextRequest(BaseModel):
-    text: str = Field(..., examples=["hello world"])
+@app.post(
+    "/api/android/swipe",
+    summary="Gửi lệnh swipe tới Android Automotive",
+    tags=["Android ADB"],
+)
+async def android_swipe(payload: SwipePayload):
+    """Thực hiện `adb shell input swipe x1 y1 x2 y2` trên màn hình Android Automotive."""
+    device = _require_adb()
+    try:
+        await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: device.shell(
+                f"input swipe {payload.x1} {payload.y1} {payload.x2} {payload.y2}"
+            ),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ADB swipe failed: {exc}")
+    return {
+        "action": "swipe",
+        "from": {"x": payload.x1, "y": payload.y1},
+        "to": {"x": payload.x2, "y": payload.y2},
+        "status": "ok",
+    }
 
 
-class TextResponse(BaseModel):
-    status: str = "success"
-    action: str = "text"
+@app.get(
+    "/api/android/screenshot",
+    summary="Chụp màn hình Android Automotive",
+    tags=["Android ADB"],
+    response_class=Response,
+)
+async def android_screenshot():
+    """
+    Chụp màn hình bằng `adb exec-out screencap -p`.
+    Trả về PNG binary (Content-Type: image/png).
+    """
+    loop = asyncio.get_event_loop()
+
+    def _do_screenshot() -> bytes:
+        result = subprocess.run(
+            ["adb", "-s", f"{ADB_HOST}:{ADB_PORT}", "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=15,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.decode(errors="replace"))
+        return result.stdout
+
+    try:
+        png_bytes = await loop.run_in_executor(None, _do_screenshot)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Screenshot failed: {exc}")
+
+    return Response(content=png_bytes, media_type="image/png")
+
+
+# ──────────────────────────────────────────────────────────────
+# D. Screen Recording
+# ──────────────────────────────────────────────────────────────
+
+@app.post(
+    "/api/android/record/start",
+    summary="Bắt đầu quay màn hình Android",
+    tags=["Screen Recording"],
+)
+async def record_start():
+    """
+    Chạy `adb shell screenrecord` trong background subprocess.
+    Giới hạn tối đa **180 giây**. Gọi `/record/stop` để dừng sớm.
+    """
+    global record_proc
+
+    if record_proc is not None and record_proc.poll() is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Recording already in progress. Call /record/stop first.",
+        )
+
+    cmd = [
+        "adb", "-s", f"{ADB_HOST}:{ADB_PORT}",
+        "shell", "screenrecord",
+        "--time-limit", "180",
+        RECORD_OUTPUT_PATH,
+    ]
+
+    try:
+        record_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to start recording: {exc}")
+
+    logger.info("Screen recording started (PID=%d)", record_proc.pid)
+    return {
+        "status": "recording_started",
+        "pid": record_proc.pid,
+        "output": RECORD_OUTPUT_PATH,
+    }
+
+
+@app.post(
+    "/api/android/record/stop",
+    summary="Dừng quay màn hình và kéo file về container",
+    tags=["Screen Recording"],
+)
+async def record_stop():
+    """
+    Dừng subprocess quay màn hình, chờ 1.5s để file được flush,
+    sau đó `adb pull` file về container tại `/tmp/record.mp4`.
+    """
+    global record_proc
+
+    if record_proc is None or record_proc.poll() is not None:
+        raise HTTPException(status_code=409, detail="No active recording to stop.")
+
+    record_proc.terminate()
+    try:
+        record_proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        record_proc.kill()
+
+    # Chờ thiết bị flush buffer
+    await asyncio.sleep(1.5)
+
+    def _pull_file() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                "adb", "-s", f"{ADB_HOST}:{ADB_PORT}",
+                "pull", RECORD_OUTPUT_PATH, LOCAL_RECORD_PATH,
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+
+    try:
+        result = await asyncio.get_event_loop().run_in_executor(None, _pull_file)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.decode(errors="replace"))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to pull recording: {exc}")
+
+    logger.info("Recording pulled to %s", LOCAL_RECORD_PATH)
+    record_proc = None
+    return {"status": "recording_stopped", "local_path": LOCAL_RECORD_PATH}
+
+
+@app.get(
+    "/api/android/record/download",
+    summary="Tải file video quay màn hình",
+    tags=["Screen Recording"],
+    response_class=FileResponse,
+)
+async def record_download():
+    """
+    Trả về file `record.mp4` đã kéo về container.
+    Gọi `/record/stop` trước khi download.
+    """
+    record_path = Path(LOCAL_RECORD_PATH)
+    if not record_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Recording file not found. Call /record/stop first.",
+        )
+    return FileResponse(
+        path=str(record_path),
+        media_type="video/mp4",
+        filename="record.mp4",
+    )
+
+
+# ──────────────────────────────────────────────────────────────
+# E. AI Agent Endpoints (text input, UI dump, reset)
+# ──────────────────────────────────────────────────────────────
+
+class TextPayload(BaseModel):
     text: str
 
 
-class ResetResponse(BaseModel):
-    status: str = "success"
-    action: str = "reset"
-
-
-class ElementsResponse(BaseModel):
-    elements: list[dict]
-
-
-class RecordStartResponse(BaseModel):
-    status: str = "success"
-    message: str = "Started screen recording on the Android VM."
-
-
-# ---------------------------------------------------------------------------
-# 1. CAN / LIN Signal Control Endpoints
-# ---------------------------------------------------------------------------
+@app.post(
+    "/api/android/text",
+    summary="Type text vao Android Automotive",
+    tags=["Android ADB"],
+)
+async def android_text(payload: TextPayload):
+    """Thuc hien `adb shell input text <text>` tren man hinh Android Automotive."""
+    device = _require_adb()
+    safe_text = payload.text.replace(" ", "%s")
+    try:
+        await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: device.shell(f"input text {safe_text}"),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ADB text input failed: {exc}")
+    return {"action": "text", "text": payload.text, "status": "ok"}
 
 
 @app.post(
-    "/api/v1/can/set-signal",
-    response_model=SetSignalResponse,
-    tags=["CAN / LIN Signal Controls"],
-    summary="Publish a CAN signal to KUKSA Broker",
+    "/api/android/reset",
+    summary="Reset Android Automotive ve Home screen",
+    tags=["Android ADB"],
 )
-async def can_set_signal(body: SetSignalRequest) -> SetSignalResponse:
-    """Send/Publish a CAN signal value to the KUKSA Databroker VSS tree."""
-    await kuksa.set_current_value(body.signal_path, body.value)
-    return SetSignalResponse(signal=body.signal_path, value=body.value)
-
-
-@app.post(
-    "/api/v1/lin/set-hvac-temp",
-    response_model=SetHvacTempResponse,
-    tags=["CAN / LIN Signal Controls"],
-    summary="Actuate HVAC temperature via LIN (KUKSA target value)",
-)
-async def lin_set_hvac_temp(body: SetHvacTempRequest) -> SetHvacTempResponse:
-    """Simulate a LIN event to change HVAC cabin temperature via KUKSA actuate."""
-    vss_path = "Vehicle.Cabin.HVAC.Station.Row1.Driver.Temperature"
-    await kuksa.set_target_value(vss_path, body.temperature)
-    return SetHvacTempResponse(value=body.temperature)
+async def android_reset():
+    """Wake up, dismiss keyguard, go to home screen."""
+    device = _require_adb()
+    try:
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, lambda: device.shell("input keyevent KEYCODE_WAKEUP"))
+        await loop.run_in_executor(None, lambda: device.shell("wm dismiss-keyguard"))
+        await loop.run_in_executor(None, lambda: device.shell("input keyevent KEYCODE_HOME"))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ADB reset failed: {exc}")
+    return {"action": "reset", "status": "ok"}
 
 
 @app.get(
-    "/api/v1/vehicle/telemetry",
-    response_model=TelemetryResponse,
-    tags=["CAN / LIN Signal Controls"],
-    summary="Read real-time vehicle telemetry from VSS Tree",
+    "/api/android/elements",
+    summary="Dump UI hierarchy tu Android Automotive",
+    tags=["Android ADB"],
 )
-async def vehicle_telemetry() -> TelemetryResponse:
-    """Fetch current speed and HVAC temperature from KUKSA Databroker."""
-    paths = [
-        "Vehicle.Speed",
-        "Vehicle.Cabin.HVAC.Station.Row1.Driver.Temperature",
-    ]
-    values = await kuksa.get_current_values(paths)
-    return TelemetryResponse(
-        speed_kmh=values.get("Vehicle.Speed"),
-        hvac_temp_degc=values.get(
-            "Vehicle.Cabin.HVAC.Station.Row1.Driver.Temperature"
-        ),
-    )
+async def android_elements():
+    """
+    Dump UI hierarchy bang uiautomator va parse thanh danh sach elements.
+    Tra ve JSON voi truong `elements` chua cac element co `type`, `text`, `bbox`, `state`, `id`.
+    """
+    import re
+    import xml.etree.ElementTree as ET
+
+    device = _require_adb()
+
+    def _dump_and_parse() -> list:
+        # Try stdout dump first
+        out = device.shell("uiautomator dump /dev/tty")
+        xml_str = out if out.strip().startswith("<?xml") else None
+
+        if xml_str is None:
+            # Fallback to file dump
+            device.shell("uiautomator dump /sdcard/window_dump.xml")
+            xml_str = device.shell("cat /sdcard/window_dump.xml")
+            device.shell("rm /sdcard/window_dump.xml")
+
+        if not xml_str or not xml_str.strip().startswith("<?xml"):
+            return []
+
+        root = ET.fromstring(xml_str.strip())
+        els = []
+
+        def _traverse(node):
+            bounds_str = node.attrib.get("bounds", "")
+            if bounds_str and bounds_str != "[0,0][0,0]":
+                m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds_str)
+                if m:
+                    x1, y1, x2, y2 = map(int, m.groups())
+                    els.append({
+                        "type": node.attrib.get("class", "").split(".")[-1],
+                        "text": node.attrib.get("text", "") or node.attrib.get("content-desc", ""),
+                        "bbox": [x1, y1, x2, y2],
+                        "state": "checked" if node.attrib.get("checked") == "true" else None,
+                        "id": node.attrib.get("resource-id", ""),
+                    })
+            for child in node:
+                _traverse(child)
+
+        _traverse(root)
+        return els
+
+    try:
+        elements = await asyncio.get_event_loop().run_in_executor(None, _dump_and_parse)
+    except Exception as exc:
+        logger.error("UI dump failed: %s", exc)
+        elements = []
+
+    return {"elements": elements}
 
 
-# ---------------------------------------------------------------------------
-# 2. Android Screen Controls (Touch / Gestures)
-# ---------------------------------------------------------------------------
-
-
-@app.post(
-    "/api/v1/android/touch",
-    response_model=TouchResponse,
-    tags=["Android Screen Controls"],
-    summary="Tap on Android screen at (x, y)",
-)
-async def android_touch(body: TouchRequest) -> TouchResponse:
-    """Send a single-tap input event to the Android VM at the given coordinates."""
-    await adb_ctrl.tap(body.x, body.y)
-    return TouchResponse(x=body.x, y=body.y)
-
-
-@app.post(
-    "/api/v1/android/swipe",
-    response_model=SwipeResponse,
-    tags=["Android Screen Controls"],
-    summary="Swipe on Android screen",
-)
-async def android_swipe(body: SwipeRequest) -> SwipeResponse:
-    """Perform a swipe gesture from (start_x, start_y) to (end_x, end_y)."""
-    await adb_ctrl.swipe(
-        body.start_x,
-        body.start_y,
-        body.end_x,
-        body.end_y,
-        body.duration_ms,
-    )
-    return SwipeResponse()
-
-
-@app.post(
-    "/api/v1/android/text",
-    response_model=TextResponse,
-    tags=["Android Screen Controls"],
-    summary="Type text on Android screen",
-)
-async def android_text(body: TextRequest) -> TextResponse:
-    """Type text into the currently focused input field."""
-    await adb_ctrl.input_text(body.text)
-    return TextResponse(text=body.text)
-
-
-@app.post(
-    "/api/v1/android/reset",
-    response_model=ResetResponse,
-    tags=["Android Screen Controls"],
-    summary="Reset Android screen state",
-)
-async def android_reset() -> ResetResponse:
-    """Wake up device, dismiss keyguard, and go to home screen."""
-    await adb_ctrl.reset()
-    return ResetResponse()
-
-
-@app.get(
-    "/api/v1/android/elements",
-    response_model=ElementsResponse,
-    tags=["Android Screen Controls"],
-    summary="Dump Android UI elements",
-)
-async def android_elements() -> ElementsResponse:
-    """Fetch the accessibility element tree from uiautomator."""
-    els = await adb_ctrl.get_elements()
-    return ElementsResponse(elements=els)
-
-
-# ---------------------------------------------------------------------------
-# 3. AI Vision & Screen Recording
-# ---------------------------------------------------------------------------
-
-
-@app.get(
-    "/api/v1/android/screenshot",
-    tags=["AI Vision & Screen Recording"],
-    summary="Capture a real-time screenshot (PNG)",
-    responses={200: {"content": {"image/png": {}}}},
-)
-async def android_screenshot() -> Response:
-    """Take a screenshot of the Android VM screen and return raw PNG bytes."""
-    png_data = await adb_ctrl.screenshot_png()
-    return Response(content=png_data, media_type="image/png")
-
-
-@app.post(
-    "/api/v1/android/record/start",
-    response_model=RecordStartResponse,
-    tags=["AI Vision & Screen Recording"],
-    summary="Start background screen recording",
-)
-async def android_record_start(background_tasks: BackgroundTasks) -> RecordStartResponse:
-    """Begin a background screenrecord session on the Android VM via ADB."""
-    await adb_ctrl.start_recording(background_tasks)
-    return RecordStartResponse()
-
-
-@app.post(
-    "/api/v1/android/record/stop-and-download",
-    tags=["AI Vision & Screen Recording"],
-    summary="Stop recording and stream back the MP4 video",
-    responses={200: {"content": {"video/mp4": {}}}},
-)
-async def android_record_stop_and_download() -> StreamingResponse:
-    """Stop the active screenrecord, pull the video file, and stream it back."""
-    local_path = await adb_ctrl.stop_and_download()
-
-    def _iter_file():
-        with open(local_path, "rb") as fh:
-            while chunk := fh.read(1024 * 256):
-                yield chunk
-
-    return StreamingResponse(
-        _iter_file(),
-        media_type="video/mp4",
-        headers={
-            "Content-Disposition": f'attachment; filename="{local_path.name}"',
-        },
-    )
-
-
-# ---------------------------------------------------------------------------
+# ──────────────────────────────────────────────────────────────
 # Health Check
-# ---------------------------------------------------------------------------
+# ──────────────────────────────────────────────────────────────
 
+@app.get("/health", summary="Health check", tags=["System"])
+async def health():
+    """Kiem tra trang thai ket noi cua cac subsystem."""
+    return {
+        "status": "ok",
+        "dbc_loaded": db is not None,
+        "zenoh_connected": zenoh_session is not None,
+        "adb_connected": adb_device is not None,
+        "can_messages_cached": len(can_cache),
+    }
 
-@app.get("/healthz", tags=["System"], summary="Liveness probe")
-async def healthz() -> dict:
-    return {"status": "ok", "service": "ai_test_gateway"}

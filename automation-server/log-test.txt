@@ -1,0 +1,61 @@
+PS C:\Users\Lenovo\Downloads\AIVL\AIVL\automation-server> python tests/test_gateway_device.py
+================================================================
+  GatewayDevice Integration Test
+================================================================
+
+[MOCK] Starting mock ai-test-gateway server...
+   Mock server ready at http://127.0.0.1:18765
+
+[TEST] Testing GatewayDevice methods:
+
+  PASS info(): {'backend': 'gateway', 'width': 1280, 'height': 800, 'theme': 'unknown', 'layout': 'n/a', 'gateway_status': 'ok', 'gateway_service': 'ai_test_gateway'}
+  PASS screenshot(): 4789 bytes, 1280x800
+  PASS screenshot_b64(): 6388 chars base64
+  PASS tap(500, 300): {'ok': True}
+  PASS swipe(100,400 → 800,400): {'ok': True}
+  PASS input_text() stub: input_text not supported by gateway API (request POST /api/v
+  PASS elements() stub: []
+  PASS vhal_get('Vehicle.Speed'): 65.0
+  PASS vhal_get('HVAC_TEMPERATURE_SET'): 22.5
+  PASS vhal_get('UNKNOWN_PROP'): prop 'UNKNOWN_PROP' has no telemetry mapping in the gateway
+  PASS vhal_all(): {'Vehicle.Speed': 65.0, 'HVAC_TEMPERATURE_SET:left': 22.5}
+  PASS vhal_set('Vehicle.Speed', 120.0): {'ok': True, 'prop': 'Vehicle.Speed', 'area': None, 'value': 120.0}
+  PASS vhal_set('HVAC_TEMPERATURE_SET', 24.5): {'ok': True, 'prop': 'HVAC_TEMPERATURE_SET', 'area': 'left', 'value': 24.5}
+  PASS set_theme() stub: set_theme not supported by gateway API
+  PASS set_layout() stub: layout shift is not supported by gateway
+  PASS reset(): no-op completed
+  PASS events(): 8 entries
+  PASS start_recording(): {'ok': True}
+  PASS stop_recording(): 13 bytes
+
+  GatewayDevice: 18 passed, 0 failed
+
+[START] Starting automation-server with DEVICE_BACKEND=gateway...
+AUTOMATION_API_TOKEN is empty: automation-server auth DISABLED (dev only). Set it before any multi-machine deployment.
+   Automation-server ready at http://127.0.0.1:18766
+
+  [ROUTE] Testing automation-server /device/* routes → gateway
+
+  PASS GET /health: backend=gateway
+  PASS GET /device/state: 1280x800
+  PASS GET /device/screenshot: 6388 chars
+  PASS POST /device/tap: {'ok': True}
+  PASS POST /device/swipe: {'ok': True}
+  PASS POST /device/text (stub): input_text not supported by gateway API (request P
+  PASS GET /device/elements (stub): {'elements': []}
+  PASS GET /device/vhal: speed=65.0
+  PASS GET /device/vhal/all: {'Vehicle.Speed': 65.0, 'HVAC_TEMPERATURE_SET:left': 22.5}
+  PASS POST /device/vhal (inject): {'ok': True, 'prop': 'Vehicle.Speed', 'area': None, 'value': 100.0}
+  PASS POST /device/reset: {'ok': True}
+  PASS GET /device/events: 5 entries
+  PASS GET /catalog: 7 tools
+  PASS POST /invoke (hmi_touch tap): runId=3eb666054a80466aa53e25d85fbed487
+  PASS GET /invoke/3eb666054a80466aa53e25d85fbed487: status=done
+  PASS POST /invoke (screenshot_record): got image_b64
+
+  [OK] All automation-server route tests PASSED!
+
+================================================================
+  PASS ALL TESTS PASSED
+================================================================
+PS C:\Users\Lenovo\Downloads\AIVL\AIVL\automation-server> 

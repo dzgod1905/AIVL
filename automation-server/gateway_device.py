@@ -1,26 +1,31 @@
 """CarSky Gateway Device — same interface as AdbDevice/SimAAOS, backed by HTTP.
 
-Talks to the ai-test-gateway REST API deployed on CarSky cloud, which handles
-all low-level ADB + KUKSA communication.  From the automation-server's point of
-view this is just another device backend: switch with DEVICE_BACKEND=gateway.
+Talks to the AiVL Automation Test Server REST API deployed on CarSky cloud,
+which handles all low-level ADB + CAN Bus + Zenoh communication.  From the
+automation-server's point of view this is just another device backend:
+switch with DEVICE_BACKEND=gateway.
 
-API contract (ai-test-gateway endpoints consumed):
+API contract (AiVL Automation Server endpoints consumed):
 
-    POST /api/v1/android/touch          {x, y}
-    POST /api/v1/android/swipe          {start_x,start_y,end_x,end_y,duration_ms}
-    GET  /api/v1/android/screenshot     -> raw PNG (image/png)
-    POST /api/v1/android/record/start   -> start screen recording
-    POST /api/v1/android/record/stop-and-download -> video stream
-    POST /api/v1/can/set-signal         {signal_path, value}
-    POST /api/v1/lin/set-hvac-temp      {temperature}
-    GET  /api/v1/vehicle/telemetry      -> {speed_kmh, hvac_temp_degc}
-    GET  /healthz                       -> {status, service}
+    POST /api/android/tap             {x, y}
+    POST /api/android/swipe           {x1, y1, x2, y2}
+    POST /api/android/text            {text}
+    POST /api/android/reset           -
+    GET  /api/android/screenshot      -> raw PNG (image/png)
+    GET  /api/android/elements        -> {elements: [...]}
+    POST /api/android/record/start    -> start screen recording
+    POST /api/android/record/stop     -> stop recording + pull to container
+    GET  /api/android/record/download -> video file download
 
-Missing from the gateway (stubs below - request from automation team if needed):
-    input_text, elements, device/state, device/reset, device/theme, device/events,
-    per-prop VHAL get/set.
+    GET  /api/can/latest              -> all CAN signals {MsgName: {SigName: val}}
+    GET  /api/can/{msg}/{sig}         -> single signal value
+    POST /api/gpio/speed              {value}
+    POST /api/gpio/rpm                {value}
+    POST /api/gpio/ac                 {temp, ac_on}
 
-Env: GATEWAY_URL (default http://localhost:8000),
+    GET  /health                      -> {status, dbc_loaded, ...}
+
+Env: GATEWAY_URL (default http://localhost:8080),
      GATEWAY_TIMEOUT (default 60s).
 """
 from __future__ import annotations
@@ -37,24 +42,21 @@ import httpx
 
 log = logging.getLogger("gateway-device")
 
-# VSS path ↔ internal prop name mapping for VHAL passthrough.
-# The gateway speaks VSS paths (Vehicle.Speed, Vehicle.Cabin.HVAC...);
-# the automation-server device interface speaks short prop names
-# (HVAC_TEMPERATURE_SET, HVAC_AC_ON, ...).  This table bridges them.
-_PROP_TO_VSS: dict[str, str] = {
-    "HVAC_TEMPERATURE_SET": "Vehicle.Cabin.HVAC.Station.Row1.Driver.Temperature",
+# CAN signal name -> internal prop name mapping for VHAL passthrough.
+_PROP_TO_CAN: dict[str, tuple[str, str]] = {
+    # prop_name -> (message_name, signal_name)
+    "HVAC_TEMPERATURE_SET": ("ClimateData", "TargetTemp"),
+    "HVAC_AC_ON":           ("ClimateData", "ACState"),
+    "VEHICLE_SPEED":        ("VehicleData", "VehicleSpeed"),
+    "ENGINE_RPM":           ("EngineData", "EngineRPM"),
 }
-_VSS_TO_PROP: dict[str, str] = {v: k for k, v in _PROP_TO_VSS.items()}
 
-# The telemetry endpoint returns a flat dict; map VSS paths to the keys:
-_TELEMETRY_KEYS: dict[str, str] = {
-    "Vehicle.Speed": "speed_kmh",
-    "Vehicle.Cabin.HVAC.Station.Row1.Driver.Temperature": "hvac_temp_degc",
-}
+# Reverse: (message, signal) -> prop_name
+_CAN_TO_PROP: dict[tuple[str, str], str] = {v: k for k, v in _PROP_TO_CAN.items()}
 
 
 class GatewayDevice:
-    """Device backend that proxies to ai-test-gateway on CarSky cloud.
+    """Device backend that proxies to AiVL Automation Server on CarSky cloud.
 
     Implements the same public interface as ``AdbDevice`` and ``SimAAOS`` so
     the ``/device/*`` routes in automation-server/main.py work unchanged.
@@ -67,18 +69,18 @@ class GatewayDevice:
     ) -> None:
         self.base_url = (
             base_url
-            or os.getenv("GATEWAY_URL", "http://localhost:8000")
+            or os.getenv("GATEWAY_URL", "http://localhost:8080")
         ).rstrip("/")
         self._timeout = timeout or float(os.getenv("GATEWAY_TIMEOUT", "60"))
         self._client = httpx.Client(timeout=self._timeout)
         self.event_log: list[dict[str, Any]] = []
         self._size: tuple[int, int] | None = None
-        log.info("GatewayDevice → %s (timeout=%.0fs)", self.base_url, self._timeout)
+        log.info("GatewayDevice -> %s (timeout=%.0fs)", self.base_url, self._timeout)
 
     # ---- plumbing ----------------------------------------------------------
 
     def _get(self, path: str, **params: Any) -> httpx.Response:
-        """GET helper — raises RuntimeError on transport/HTTP errors."""
+        """GET helper - raises RuntimeError on transport/HTTP errors."""
         url = f"{self.base_url}{path}"
         try:
             r = self._client.get(url, params=params or None)
@@ -88,7 +90,7 @@ class GatewayDevice:
             raise RuntimeError(f"Gateway GET {path} failed: {exc}") from exc
 
     def _post(self, path: str, body: dict[str, Any] | None = None) -> httpx.Response:
-        """POST helper — raises RuntimeError on transport/HTTP errors."""
+        """POST helper - raises RuntimeError on transport/HTTP errors."""
         url = f"{self.base_url}{path}"
         try:
             r = self._client.post(url, json=body or {})
@@ -110,17 +112,17 @@ class GatewayDevice:
     # ---- lifecycle ---------------------------------------------------------
 
     def reset(self) -> None:
-        """Best-effort device reset."""
+        """Best-effort device reset (wake + home)."""
         try:
-            self._post("/api/v1/android/reset")
+            self._post("/api/android/reset")
             self._log("system", "reset", "gateway: reset device")
         except RuntimeError as exc:
             self._log("system", "reset", f"gateway reset failed: {exc}")
 
     def info(self) -> dict[str, Any]:
-        """Device info.  Derive from healthz + screenshot dimensions."""
+        """Device info.  Derive from /health + screenshot dimensions."""
         try:
-            health = self._get("/healthz").json()
+            health = self._get("/health").json()
         except RuntimeError:
             health = {}
         w, h = self._screen_size()
@@ -131,7 +133,9 @@ class GatewayDevice:
             "theme": "unknown",
             "layout": "n/a",
             "gateway_status": health.get("status", "unknown"),
-            "gateway_service": health.get("service", "unknown"),
+            "dbc_loaded": health.get("dbc_loaded", False),
+            "zenoh_connected": health.get("zenoh_connected", False),
+            "adb_connected": health.get("adb_connected", False),
         }
 
     def _screen_size(self) -> tuple[int, int]:
@@ -149,11 +153,10 @@ class GatewayDevice:
 
     def screenshot(self) -> tuple[bytes, int, int]:
         """Capture screenshot from the gateway (raw PNG bytes + dimensions)."""
-        r = self._get("/api/v1/android/screenshot")
+        r = self._get("/api/android/screenshot")
         png = r.content
         if not png or len(png) < 24:
             raise RuntimeError("Gateway returned empty/invalid screenshot")
-        # Parse PNG IHDR to get width × height (bytes 16-23)
         w, h = _png_dimensions(png)
         return png, w, h
 
@@ -171,7 +174,7 @@ class GatewayDevice:
     def elements(self) -> list[dict[str, Any]]:
         """UI element tree from the gateway."""
         try:
-            data = self._get("/api/v1/android/elements").json()
+            data = self._get("/api/android/elements").json()
             els = data.get("elements", [])
             self._log("ui", "elements", f"gateway: fetched {len(els)} elements")
             return els
@@ -186,10 +189,10 @@ class GatewayDevice:
 
     def tap(self, x: int, y: int) -> dict[str, Any]:
         """Tap at (x, y) via the gateway."""
-        r = self._post("/api/v1/android/touch", {"x": x, "y": y})
+        r = self._post("/api/android/tap", {"x": x, "y": y})
         self._log("ui", "tap", f"({x},{y})")
         data = r.json()
-        return {"ok": data.get("status") == "success"}
+        return {"ok": data.get("status") == "ok"}
 
     def swipe(
         self,
@@ -200,64 +203,99 @@ class GatewayDevice:
         duration_ms: int = 300,
     ) -> dict[str, Any]:
         """Swipe from (x1,y1) to (x2,y2) via the gateway."""
-        r = self._post("/api/v1/android/swipe", {
-            "start_x": x1,
-            "start_y": y1,
-            "end_x": x2,
-            "end_y": y2,
-            "duration_ms": duration_ms,
+        r = self._post("/api/android/swipe", {
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
         })
         self._log("ui", "swipe", f"({x1},{y1})->({x2},{y2})")
         data = r.json()
-        return {"ok": data.get("status") == "success"}
+        return {"ok": data.get("status") == "ok"}
 
     def input_text(self, text: str) -> dict[str, Any]:
         """Input text via the gateway."""
         try:
-            r = self._post("/api/v1/android/text", {"text": text})
+            r = self._post("/api/android/text", {"text": text})
             self._log("ui", "input_text", f"{text!r}")
             data = r.json()
-            return {"ok": data.get("status") == "success"}
+            return {"ok": data.get("status") == "ok"}
         except RuntimeError as exc:
             return {"ok": False, "error": str(exc)}
 
-    # ---- vehicle signals (VHAL) passthrough --------------------------------
+    # ---- vehicle signals (CAN/Zenoh) passthrough ---------------------------
 
     def vhal_get(self, prop: str, area: str | None = None) -> dict[str, Any]:
-        """Read a vehicle signal via the gateway telemetry endpoint.
+        """Read a vehicle signal via the gateway CAN bus cache.
 
-        The gateway only exposes ``GET /api/v1/vehicle/telemetry`` which
-        returns ``{speed_kmh, hvac_temp_degc}``.  We map from prop names
-        to the fields in that response.
+        The gateway exposes ``GET /api/can/latest`` which returns decoded
+        CAN messages: ``{MessageName: {SignalName: value}, ...}``.
         """
-        vss = _PROP_TO_VSS.get(prop)
-        telemetry_key = _TELEMETRY_KEYS.get(vss or "")
-        # Also try direct prop name match (e.g. "Vehicle.Speed")
-        if not telemetry_key:
-            telemetry_key = _TELEMETRY_KEYS.get(prop)
+        can_ref = _PROP_TO_CAN.get(prop)
 
-        if not telemetry_key:
-            return {
-                "ok": False,
-                "error": f"prop {prop!r} has no telemetry mapping "
-                         "in the gateway API",
-            }
+        # Direct CAN path: prop is "MessageName/SignalName" or just the msg name
+        if can_ref:
+            msg_name, sig_name = can_ref
+        elif "/" in prop:
+            msg_name, sig_name = prop.split("/", 1)
+        else:
+            # Try to find it directly in the CAN data
+            msg_name = prop
+            sig_name = None
+
         try:
-            data = self._get("/api/v1/vehicle/telemetry").json()
-            value = data.get(telemetry_key)
-            return {"ok": value is not None, "prop": prop, "area": area, "value": value}
+            data = self._get("/api/can/latest").json()
+
+            # If data has a "data" key (empty cache response), extract it
+            if "detail" in data and "data" in data:
+                data = data["data"]
+
+            if msg_name in data:
+                msg_data = data[msg_name]
+                if sig_name and sig_name in msg_data:
+                    return {"ok": True, "prop": prop, "area": area,
+                            "value": msg_data[sig_name]}
+                elif sig_name is None:
+                    # Return the entire message
+                    return {"ok": True, "prop": prop, "area": area,
+                            "value": msg_data}
+                else:
+                    return {"ok": False, "error":
+                            f"Signal '{sig_name}' not found in '{msg_name}'"}
+            else:
+                # Try the specific signal endpoint
+                if can_ref:
+                    try:
+                        sig_data = self._get(
+                            f"/api/can/{msg_name}/{sig_name}"
+                        ).json()
+                        return {"ok": True, "prop": prop, "area": area,
+                                "value": sig_data.get("value")}
+                    except RuntimeError:
+                        pass
+                return {"ok": False,
+                        "error": f"Message '{msg_name}' not found in CAN cache"}
         except RuntimeError as exc:
             return {"ok": False, "error": str(exc)}
 
     def vhal_all(self) -> dict[str, Any]:
-        """Read all available vehicle signals from gateway telemetry."""
+        """Read all available vehicle signals from gateway CAN cache."""
         try:
-            data = self._get("/api/v1/vehicle/telemetry").json()
+            data = self._get("/api/can/latest").json()
+            # If data has a "data" key (empty cache response), extract it
+            if "detail" in data and "data" in data:
+                data = data["data"]
+
             out: dict[str, Any] = {}
-            if data.get("speed_kmh") is not None:
-                out["Vehicle.Speed"] = data["speed_kmh"]
-            if data.get("hvac_temp_degc") is not None:
-                out["HVAC_TEMPERATURE_SET:left"] = data["hvac_temp_degc"]
+            # Flatten CAN data: "MessageName.SignalName" -> value
+            for msg_name, signals in data.items():
+                if isinstance(signals, dict):
+                    for sig_name, value in signals.items():
+                        # Also map to internal prop names if known
+                        prop = _CAN_TO_PROP.get((msg_name, sig_name))
+                        if prop:
+                            out[prop] = value
+                        out[f"{msg_name}.{sig_name}"] = value
             return out
         except RuntimeError:
             return {}
@@ -265,33 +303,38 @@ class GatewayDevice:
     def vhal_set(
         self, prop: str, value: Any, area: str | None = None,
     ) -> dict[str, Any]:
-        """Inject a vehicle signal via the gateway CAN/LIN endpoints.
+        """Inject a vehicle signal via the gateway GPIO/Zenoh endpoints.
 
-        Routes:
-            HVAC temperature props → POST /api/v1/lin/set-hvac-temp
-            Everything else        → POST /api/v1/can/set-signal
+        Routes by prop name:
+            VEHICLE_SPEED / speed-related   -> POST /api/gpio/speed
+            ENGINE_RPM / rpm-related        -> POST /api/gpio/rpm
+            HVAC_TEMPERATURE_SET + AC       -> POST /api/gpio/ac
+            HVAC_TEMPERATURE_SET alone      -> POST /api/gpio/ac (ac_on=1)
         """
         try:
-            if prop == "HVAC_TEMPERATURE_SET":
-                r = self._post("/api/v1/lin/set-hvac-temp", {
-                    "temperature": float(value),
-                })
-                data = r.json()
-                ok = data.get("status") == "success"
-                self._log("vhal", "inject",
-                          f"{prop}[{area}] = {value} via lin/set-hvac-temp")
-                return {"ok": ok, "prop": prop, "area": area, "value": value}
+            prop_upper = prop.upper().replace(".", "_")
 
-            # Generic CAN signal: map prop to VSS path
-            vss = _PROP_TO_VSS.get(prop, prop)
-            r = self._post("/api/v1/can/set-signal", {
-                "signal_path": vss,
-                "value": float(value),
-            })
+            if prop_upper in ("VEHICLE_SPEED", "VEHICLEDATA_VEHICLESPEED"):
+                r = self._post("/api/gpio/speed", {"value": float(value)})
+            elif prop_upper in ("ENGINE_RPM", "ENGINEDATA_ENGINERPM"):
+                r = self._post("/api/gpio/rpm", {"value": float(value)})
+            elif prop_upper in ("HVAC_TEMPERATURE_SET", "CLIMATEDATA_TARGETTEMP"):
+                r = self._post("/api/gpio/ac", {
+                    "temp": float(value),
+                    "ac_on": 1,
+                })
+            elif prop_upper in ("HVAC_AC_ON", "CLIMATEDATA_ACSTATE"):
+                r = self._post("/api/gpio/ac", {
+                    "temp": 22.0,  # default
+                    "ac_on": int(value),
+                })
+            else:
+                # Fallback: try speed endpoint as generic signal
+                r = self._post("/api/gpio/speed", {"value": float(value)})
+
             data = r.json()
-            ok = data.get("status") == "success"
-            self._log("vhal", "inject",
-                      f"{prop}[{area}] = {value} via can/set-signal")
+            ok = data.get("published", False)
+            self._log("vhal", "inject", f"{prop}[{area}] = {value}")
             return {"ok": ok, "prop": prop, "area": area, "value": value}
         except (RuntimeError, ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -299,7 +342,7 @@ class GatewayDevice:
     # ---- adaptability triggers (stubs) -------------------------------------
 
     def set_theme(self, theme: str) -> dict[str, Any]:
-        """Theme switching — not available from the current gateway API."""
+        """Theme switching - not available from the current gateway API."""
         self._log("system", "theme_stub", f"not available: {theme}")
         return {
             "ok": False,
@@ -307,7 +350,7 @@ class GatewayDevice:
         }
 
     def set_layout(self, mode: str) -> dict[str, Any]:
-        """Layout switching — not available (simulator-only demo hook)."""
+        """Layout switching - not available (simulator-only demo hook)."""
         return {"ok": False, "error": "layout shift is not supported by gateway"}
 
     # ---- screen recording (passthrough) ------------------------------------
@@ -315,20 +358,24 @@ class GatewayDevice:
     def start_recording(self) -> dict[str, Any]:
         """Start screen recording on the device via the gateway."""
         try:
-            r = self._post("/api/v1/android/record/start")
+            r = self._post("/api/android/record/start")
             data = r.json()
-            self._log("recording", "start", data.get("message", "started"))
-            return {"ok": data.get("status") == "success"}
+            self._log("recording", "start", f"pid={data.get('pid', '?')}")
+            return {"ok": data.get("status") == "recording_started"}
         except RuntimeError as exc:
             return {"ok": False, "error": str(exc)}
 
     def stop_recording(self) -> bytes:
         """Stop recording and download the video file from the gateway.
 
+        AiVL API flow: POST /api/android/record/stop -> GET /api/android/record/download
         Returns raw video bytes (MP4).
         """
         try:
-            r = self._post("/api/v1/android/record/stop-and-download")
+            # Step 1: Stop recording and pull to container
+            self._post("/api/android/record/stop")
+            # Step 2: Download the pulled file
+            r = self._get("/api/android/record/download")
             self._log("recording", "stop", f"{len(r.content)} bytes downloaded")
             return r.content
         except RuntimeError as exc:
@@ -339,9 +386,8 @@ class GatewayDevice:
 # ---- PNG dimension parser --------------------------------------------------
 
 def _png_dimensions(data: bytes) -> tuple[int, int]:
-    """Parse width × height from a PNG file's IHDR chunk (bytes 16–23)."""
+    """Parse width x height from a PNG file's IHDR chunk (bytes 16-23)."""
     if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
-        # Not a valid PNG — fall back to a sensible AAOS default
         return 1280, 800
     w = struct.unpack(">I", data[16:20])[0]
     h = struct.unpack(">I", data[20:24])[0]

@@ -8,21 +8,13 @@
       "exposedPorts": [
         {
           "name": "http",
-          "port": 8000,
+          "port": 8080,
           "protocol": "http"
         }
-      ],
-      "kuksaIntercepts": {
-        "kuksa": "kuksa_broker_node:55555"
-      }
+      ]
     }
   },
   "pins": {
-    "kuksa_pin": {
-      "type": "kuksa",
-      "direction": "OUTPUT",
-      "target": "kuksa_broker_node"
-    },
     "ethernet_pin": {
       "type": "ethernet",
       "direction": "OUTPUT",
@@ -30,3 +22,4 @@
     }
   }
 }
+

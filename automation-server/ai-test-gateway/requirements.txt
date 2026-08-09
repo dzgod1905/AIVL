@@ -1,6 +1,20 @@
-fastapi>=0.110,<1
-uvicorn[standard]>=0.29,<1
-pydantic>=2.0,<3
-pure-python-adb>=0.3.0.dev0,<1
-kuksa-client>=0.4,<1
+# ──────────────────────────────────────────────────────────────
+# CarSky Automation Test Server — Python Dependencies
+# ──────────────────────────────────────────────────────────────
 
+# Web Framework
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+
+# CAN Bus
+python-can==4.4.2
+cantools==40.0.0
+
+# Zenoh middleware
+eclipse-zenoh==1.0.3
+
+# ADB controller
+adbutils==2.8.1
+
+# Pydantic (pinned cho FastAPI compat)
+pydantic==2.10.3
